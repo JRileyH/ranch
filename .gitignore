@@ -1,0 +1,3 @@
+*.corral-bak.*
+*.corral-tmp
+.DS_Store

@@ -1,0 +1,1145 @@
+#!/usr/bin/env bash
+# corral: list, launch, alias and stop local llama.cpp models behind one port.
+#
+# A thin wrapper over llama-server's native router mode: one always-on router
+# (launchd user agent) on 127.0.0.1:41100 serves every role in models.ini and
+# loads each model on its first request. Run `corral help` for usage.
+#
+# Written for macOS /bin/bash 3.2: no associative arrays, mapfile or ${x,,}.
+set -euo pipefail
+
+CORRAL_VERSION="0.1.0"
+
+# ------------------------------------------------------------------ paths ----
+
+self_path() {
+  local p=$0 d
+  while [ -L "$p" ]; do
+    d=$(cd -P "$(dirname "$p")" && pwd)
+    p=$(readlink "$p")
+    case $p in /*) ;; *) p="$d/$p" ;; esac
+  done
+  d=$(cd -P "$(dirname "$p")" && pwd)
+  printf '%s/%s\n' "$d" "$(basename "$p")"
+}
+
+SELF=$(self_path)
+REPO_DIR=$(cd "$(dirname "$SELF")/.." && pwd)
+REPO_CONF_DIR="$REPO_DIR/config"
+
+CONFIG_DIR="${CORRAL_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/llama}"
+MODELS_INI="$CONFIG_DIR/models.ini"
+CORRAL_CONF="$CONFIG_DIR/corral.conf"
+# Before `corral install`, fall back to the repo copies so ls/doctor/serve work.
+[ -e "$MODELS_INI" ] || MODELS_INI="$REPO_CONF_DIR/models.ini"
+[ -e "$CORRAL_CONF" ] || CORRAL_CONF="$REPO_CONF_DIR/corral.conf"
+
+HF_HUB_DIR="${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}"
+GUI="gui/$(id -u)"
+BLOCK_LO=41100
+BLOCK_HI=41199
+LOAD_TIMEOUT=${CORRAL_LOAD_TIMEOUT:-900}
+
+# Key spellings llama-server accepts for the options corral reads.
+K_HF="hf-repo,hf,hfr,LLAMA_ARG_HF_REPO"
+K_MODEL="model,m,LLAMA_ARG_MODEL"
+K_CTX="ctx-size,c,LLAMA_ARG_CTX_SIZE"
+K_NPRED="n-predict,predict,n,LLAMA_ARG_N_PREDICT"
+
+# ----------------------------------------------------------------- output ----
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  B=$'\033[1m' D=$'\033[2m' RED=$'\033[31m' GRN=$'\033[32m' YEL=$'\033[33m' N=$'\033[0m'
+else
+  B='' D='' RED='' GRN='' YEL='' N=''
+fi
+
+die() { printf '%scorral:%s %s\n' "$RED" "$N" "$*" >&2; exit 1; }
+warn() { printf '%scorral:%s %s\n' "$YEL" "$N" "$*" >&2; }
+say() { printf '%s\n' "$*"; }
+
+ASSUME_YES=0
+DRY_RUN=0
+confirm() {
+  [ "$ASSUME_YES" = 1 ] && return 0
+  if [ ! -t 0 ]; then
+    warn "$1 (not a terminal; re-run with --yes to accept)"
+    return 1
+  fi
+  local reply
+  printf '%s [y/N] ' "$1"
+  read -r reply || return 1
+  case $reply in y | Y | yes | YES) return 0 ;; *) return 1 ;; esac
+}
+
+fmt_bytes() {
+  awk -v b="${1:-0}" 'BEGIN {
+    if (b + 0 <= 0) { print "-"; exit }
+    split("B K M G T", u, " "); i = 1
+    while (b >= 1024 && i < 5) { b /= 1024; i++ }
+    if (i <= 2) printf "%d%s\n", b, u[i]; else printf "%.1f%s\n", b, u[i]
+  }'
+}
+
+fmt_dur() {
+  local s=${1:-}
+  case $s in '' | -) say "-"; return ;; esac
+  if [ "$s" -lt 60 ]; then say "${s}s"
+  elif [ "$s" -lt 3600 ]; then say "$((s / 60))m"
+  elif [ "$s" -lt 86400 ]; then say "$((s / 3600))h$((s % 3600 / 60))m"
+  else say "$((s / 86400))d$((s % 86400 / 3600))h"; fi
+}
+
+# ------------------------------------------------------------ corral.conf ----
+
+# conf_get KEY DEFAULT: value of `key = value` in corral.conf (last one wins).
+conf_get() {
+  local v=""
+  if [ -f "$CORRAL_CONF" ]; then
+    v=$(awk -v k="$1" '
+      /^[[:space:]]*[#;]/ { next }
+      {
+        line = $0
+        sub(/[[:space:]]+[#;].*$/, "", line)
+        i = index(line, "="); if (i == 0) next
+        key = substr(line, 1, i - 1); val = substr(line, i + 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+        if (key == k) { out = val; found = 1 }
+      }
+      END { if (found) print out }' "$CORRAL_CONF")
+  fi
+  printf '%s\n' "${v:-$2}"
+}
+
+# conf_keys PREFIX: keys in corral.conf starting with PREFIX, prefix stripped.
+conf_keys() {
+  [ -f "$CORRAL_CONF" ] || return 0
+  awk -v p="$1" '
+    /^[[:space:]]*[#;]/ { next }
+    {
+      i = index($0, "="); if (i == 0) next
+      key = substr($0, 1, i - 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+      if (index(key, p) == 1) print substr(key, length(p) + 1)
+    }' "$CORRAL_CONF"
+}
+
+expand_tilde() {
+  # shellcheck disable=SC2088 # matching a literal "~", not expanding it
+  case $1 in "~" | "~/"*) printf '%s%s\n' "$HOME" "${1:1}" ;; *) printf '%s\n' "$1" ;; esac
+}
+
+tildify() { case $1 in "$HOME"/*) printf '%s/%s\n' "~" "${1#"$HOME"/}" ;; *) printf '%s\n' "$1" ;; esac; }
+
+load_conf() {
+  PORT=$(conf_get port 41100)
+  HOST=$(conf_get host 127.0.0.1)
+  MODELS_MAX=$(conf_get models-max 2)
+  MEMORY_MARGIN=$(conf_get memory-margin 4096)
+  LABEL=$(conf_get label local.corral.router)
+  LOG_DIR=$(expand_tilde "$(conf_get log-dir "${XDG_STATE_HOME:-$HOME/.local/state}/llama")")
+  HARNESSES=$(conf_get harnesses opencode)
+  ROUTER_LOG="$LOG_DIR/router.log"
+  PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+  BASE_URL="http://$HOST:$PORT"
+}
+
+# ------------------------------------------------------------- models.ini ----
+
+ini_sections() {
+  awk '/^[[:space:]]*\[/ {
+    s = $0; sub(/^[[:space:]]*\[/, "", s); sub(/\][[:space:]]*$/, "", s)
+    if (s != "*") print s
+  }' "$MODELS_INI"
+}
+
+roles() { ini_sections; }
+
+is_role() {
+  local r
+  for r in $(roles); do [ "$r" = "$1" ] && return 0; done
+  return 1
+}
+
+# ini_get SECTION KEYS: value of the first of the comma-separated KEYS set in
+# SECTION, falling back to the [*] section.
+ini_get() {
+  awk -v sec="$1" -v keys="$2" '
+    BEGIN { n = split(keys, K, ",") }
+    /^[[:space:]]*[;#]/ { next }
+    /^[[:space:]]*\[/ { s = $0; sub(/^[[:space:]]*\[/, "", s); sub(/\][[:space:]]*$/, "", s); cur = s; next }
+    {
+      i = index($0, "="); if (i == 0) next
+      k = substr($0, 1, i - 1); v = substr($0, i + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      for (j = 1; j <= n; j++) if (k == K[j]) {
+        if (cur == sec && !sf) { sv = v; sf = 1 }
+        else if (cur == "*" && !gf) { gv = v; gf = 1 }
+      }
+    }
+    END { if (sf) print sv; else if (gf) print gv }' "$MODELS_INI"
+}
+
+# ini_edit SECTION KEYS [VALUE] <file: in SECTION, drop every spelling in KEYS,
+# then (if VALUE is given) write `<first key> = VALUE` where the first one was,
+# or after the section's last line. Creates the section if needed. Prints the
+# new file; the caller decides whether to write it.
+ini_edit() {
+  awk -v sec="$1" -v keys="$2" -v val="${3-}" -v set="$#" '
+    BEGIN { n = split(keys, K, ","); setting = (set >= 3) }
+    { L[NR] = $0 }
+    function hdr(line,   s) { s = line; sub(/^[[:space:]]*\[/, "", s); sub(/\][[:space:]]*$/, "", s); return s }
+    function iskey(line,   i, k, j) {
+      if (line ~ /^[[:space:]]*[;#]/) return 0
+      i = index(line, "="); if (i == 0) return 0
+      k = substr(line, 1, i - 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+      for (j = 1; j <= n; j++) if (k == K[j]) return 1
+      return 0
+    }
+    END {
+      start = 0; stop = NR
+      for (i = 1; i <= NR; i++) if (L[i] ~ /^[[:space:]]*\[/) {
+        if (start && stop == NR && i > start) { stop = i - 1; break }
+        if (hdr(L[i]) == sec) start = i
+      }
+      if (!start) {
+        for (i = 1; i <= NR; i++) print L[i]
+        if (setting) { if (NR && L[NR] != "") print ""; print "[" sec "]"; print K[1] " = " val }
+        exit
+      }
+      at = 0; last = start
+      for (i = start + 1; i <= stop; i++) {
+        if (iskey(L[i])) { if (!at) at = i; drop[i] = 1; continue }
+        if (L[i] !~ /^[[:space:]]*$/) last = i
+      }
+      if (!at) at = last
+      for (i = 1; i <= NR; i++) {
+        if (!drop[i]) print L[i]
+        if (setting && i == at) print K[1] " = " val
+      }
+    }'
+}
+
+# Write new content to models.ini in place, so the install symlink survives.
+ini_write() { printf '%s\n' "$1" >"$MODELS_INI"; }
+
+role_model() {
+  local m
+  m=$(ini_get "$1" "$K_HF")
+  [ -n "$m" ] || m=$(ini_get "$1" "$K_MODEL")
+  printf '%s\n' "$m"
+}
+
+role_ctx() {
+  local c
+  c=$(ini_get "$1" "$K_CTX")
+  case $c in '' | *[!0-9]* | 0) c=32768 ;; esac
+  printf '%s\n' "$c"
+}
+
+role_output() {
+  local o c
+  o=$(ini_get "$1" "$K_NPRED")
+  case $o in '' | *[!0-9]* | 0)
+    c=$(role_ctx "$1")
+    o=$((c / 4)); [ "$o" -le 32768 ] || o=32768 ;;
+  esac
+  printf '%s\n' "$o"
+}
+
+roles_json() {
+  local r
+  for r in $(roles); do
+    jq -nc --arg role "$r" --arg model "$(role_model "$r")" \
+      --argjson ctx "$(role_ctx "$r")" --argjson output "$(role_output "$r")" \
+      '{role: $role, model: $model, ctx: $ctx, output: $output}'
+  done | jq -sc .
+}
+
+# resolve_target NAME: the roles NAME stands for (a role, or a suite of roles).
+resolve_target() {
+  local s r
+  if is_role "$1"; then say "$1"; return; fi
+  s=$(conf_get "suite.$1" "")
+  if [ -n "$s" ]; then
+    for r in $s; do is_role "$r" || die "suite '$1' lists unknown role '$r' (roles: $(roles | xargs))"; done
+    say "$s"
+    return
+  fi
+  die "no role or suite named '$1' (roles: $(roles | xargs); suites: $(conf_keys suite. | xargs))"
+}
+
+# ------------------------------------------------------- processes / HTTP ----
+
+listen_pid() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -n1 || true; }
+
+proc_name() { basename "$(ps -o comm= -p "$1" 2>/dev/null || echo '?')"; }
+
+proc_uptime() {
+  local t d=0 h=0 m=0 s=0 a b c
+  t=$(ps -o etime= -p "$1" 2>/dev/null | tr -d ' ') || return 0
+  [ -n "$t" ] || return 0
+  case $t in *-*) d=${t%%-*}; t=${t#*-} ;; esac
+  IFS=: read -r a b c <<<"$t"
+  if [ -n "${c:-}" ]; then h=$a m=$b s=$c; else m=$a s=$b; fi
+  say $((10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s))
+}
+
+proc_rss_bytes() { local k; k=$(ps -o rss= -p "$1" 2>/dev/null | tr -d ' '); say $((${k:-0} * 1024)); }
+
+is_llama_server() { case $(proc_name "$1") in llama-server | llama) return 0 ;; *) return 1 ;; esac; }
+
+router_alive() {
+  [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$BASE_URL/health" 2>/dev/null)" = 200 ]
+}
+
+api_get() { curl -sS -m "${2:-5}" "$BASE_URL$1"; }
+
+api_post() { curl -sS -m "${3:-10}" -H 'Content-Type: application/json' -d "$2" "$BASE_URL$1"; }
+
+models_json() {
+  local j
+  j=$(api_get /models 5 2>/dev/null) && printf '%s' "$j" | jq -e .data >/dev/null 2>&1 && { printf '%s\n' "$j"; return; }
+  say '{"data":[]}'
+}
+
+# role_state ROLE: unloaded | loading | loaded | sleeping | downloading | failed | missing
+role_state() {
+  models_json | jq -r --arg r "$1" '
+    [.data[] | select(.id == $r)] | if length == 0 then "missing"
+    elif .[0].status.failed then "failed" else .[0].status.value end'
+}
+
+launchd_loaded() { launchctl print "$GUI/$LABEL" >/dev/null 2>&1; }
+
+# ----------------------------------------------------------------- status ----
+
+# collect_status: one JSON document with the router, every role (plus any
+# non-role model that is loaded), and every listener in the reserved block.
+collect_status() {
+  local mj rpid rstate=stopped managed=none rup="" rows roles_out="" listeners=""
+  local name kind st port mem pid up model lport lpid note
+  rpid=$(listen_pid "$PORT")
+  if router_alive; then rstate=running; elif [ -n "$rpid" ]; then rstate=unresponsive; fi
+  mj=$(models_json)
+  if launchd_loaded; then managed=launchd; elif [ -n "$rpid" ]; then managed=manual; fi
+  [ -z "$rpid" ] || rup=$(proc_uptime "$rpid")
+
+  rows=$(jq -r --argjson roles "$(roles | jq -R . | jq -sc .)" '
+    def port: (.status.args // []) as $a | ($a | index("--port")) as $i
+      | if $i == null or (.status.value | IN("loaded", "loading", "sleeping") | not) then 0
+        else (($a[$i + 1] // "0") | tonumber? // 0) end;
+    def mem: [(.memory.effective.devices // [])[] | (.model // 0) + (.context // 0) + (.compute // 0)] | add // 0;
+    def state: if .status.failed then "failed" else .status.value end;
+    (.data | map({key: .id, value: .}) | from_entries) as $m
+    | ( ($roles[] | . as $r | $m[$r] as $x
+          | if $x then [$r, "role", ($x | state), ($x | port), (if ($x | state) == "loaded" then ($x | mem) else 0 end)]
+            else [$r, "role", "-", 0, 0] end),
+        (.data[] | select(.id as $id | ($roles | index($id)) == null)
+          | select(.status.value != "unloaded" and .status.value != "incomplete")
+          | [.id, "other", state, port, (if state == "loaded" then mem else 0 end)]) )
+    | @tsv' <<<"$mj")
+
+  while IFS=$'\t' read -r name kind st port mem; do
+    [ -n "$name" ] || continue
+    pid="" up=""
+    if [ "${port:-0}" != 0 ]; then pid=$(listen_pid "$port"); fi
+    if [ -n "$pid" ]; then
+      up=$(proc_uptime "$pid")
+      [ "${mem:-0}" != 0 ] || mem=$(proc_rss_bytes "$pid")
+    fi
+    if [ "$kind" = role ]; then model=$(role_model "$name"); else model=$name; fi
+    roles_out+=$(jq -nc --arg name "$name" --arg kind "$kind" --arg st "$st" --arg model "$model" \
+      --arg port "$port" --arg pid "$pid" --arg mem "$mem" --arg up "$up" '
+      def num: if . == "" or . == "0" then null else tonumber end;
+      {role: $name, kind: $kind, status: $st, model: $model, pid: ($pid | num),
+       port: ($port | num), memory_bytes: ($mem | num), uptime_s: ($up | num)}')$'\n'
+  done <<<"$rows"
+
+  while IFS=$'\t' read -r lport lpid; do
+    [ -n "$lport" ] || continue
+    note=""
+    [ "$lport" = "$PORT" ] && note="corral router"
+    listeners+=$(jq -nc --argjson port "$lport" --argjson pid "$lpid" --arg cmd "$(proc_name "$lpid")" \
+      --arg note "$note" '{port: $port, pid: $pid, command: $cmd, note: $note}')$'\n'
+  done <<<"$(lsof -nP -iTCP:"$BLOCK_LO-$BLOCK_HI" -sTCP:LISTEN 2>/dev/null |
+    awk 'NR > 1 { n = split($9, a, ":"); print a[n] "\t" $2 }' | sort -n -u)"
+
+  jq -n --arg st "$rstate" --arg pid "$rpid" --arg host "$HOST" --argjson port "$PORT" \
+    --arg up "$rup" --arg managed "$managed" --arg label "$LABEL" \
+    --argjson roles "$(printf '%s' "$roles_out" | jq -sc .)" \
+    --argjson listeners "$(printf '%s' "$listeners" | jq -sc .)" '
+    def num: if . == "" then null else tonumber end;
+    {router: {status: $st, pid: ($pid | num), host: $host, port: $port, url: "http://\($host):\($port)",
+              uptime_s: ($up | num), managed: $managed, launchd_label: $label},
+     roles: $roles, listeners: $listeners}'
+}
+
+cmd_ps() {
+  local json=0 s a
+  for a in "$@"; do case $a in --json) json=1 ;; *) die "ps: unknown option $a" ;; esac; done
+  s=$(collect_status)
+  if [ "$json" = 1 ]; then printf '%s\n' "$s"; return; fi
+
+  local rst rpid rurl rup managed color
+  IFS=$'\t' read -r rst rpid rurl rup managed <<<"$(jq -r '.router | [.status, (.pid // "-"), .url, (.uptime_s // "-"), .managed] | @tsv' <<<"$s")"
+  case $rst in running) color=$GRN ;; stopped) color=$D ;; *) color=$RED ;; esac
+  [ "$managed" != launchd ] || managed="launchd ($LABEL)"
+  printf '%srouter%s  %s%-8s%s  pid %-7s %s  up %-7s  %s\n' "$B" "$N" "$color" "$rst" "$N" "$rpid" "$rurl" \
+    "$(fmt_dur "$rup")" "$managed"
+  say ""
+  printf '%s%-10s %-10s %-7s %-7s %-7s %-7s %s%s\n' "$B" ROLE STATUS PID PORT MEM UP MODEL "$N"
+  local name kind st pid port mem up model
+  while IFS=$'\t' read -r name kind st pid port mem up model; do
+    [ -n "$name" ] || continue
+    case $st in loaded) color=$GRN ;; loading | downloading) color=$YEL ;; failed) color=$RED ;; *) color=$D ;; esac
+    [ "$kind" = role ] || name="$name*"
+    printf '%-10s %s%-10s%s %-7s %-7s %-7s %-7s %s\n' "$name" "$color" "$st" "$N" "$pid" "$port" \
+      "$(fmt_bytes "$mem")" "$(fmt_dur "$up")" "$model"
+  done <<<"$(jq -r '.roles[] | [.role, .kind, .status, (.pid // "-"), (.port // "-"), (.memory_bytes // 0), (.uptime_s // "-"), (if .model == "" then "-" else .model end)] | @tsv' <<<"$s")"
+  jq -e '.roles | any(.kind == "other")' <<<"$s" >/dev/null && say "${D}* loaded, but not a role in models.ini${N}"
+
+  say ""
+  printf '%sPORTS %s-%s%s\n' "$B" "$BLOCK_LO" "$BLOCK_HI" "$N"
+  local lport lpid cmd note any=0
+  while IFS=$'\t' read -r lport lpid cmd note; do
+    [ -n "$lport" ] || continue
+    any=1
+    printf '%-7s %-14s pid %-7s %s\n' "$lport" "$cmd" "$lpid" "$note"
+  done <<<"$(jq -r '.listeners[] | [.port, .pid, .command, .note] | @tsv' <<<"$s")"
+  [ "$any" = 1 ] || say "${D}nothing listening${N}"
+  [ "$rst" = running ] || say "${D}start: corral up${N}"
+}
+
+# --------------------------------------------------------------------- ls ----
+
+# hf_files SPEC: GGUF files in the HF cache for repo[:quant], mmproj excluded.
+hf_files() {
+  local repo=${1%%:*} quant="" dir
+  case $1 in *:*) quant=${1#*:} ;; esac
+  dir="$HF_HUB_DIR/models--$(printf '%s' "$repo" | sed 's#/#--#g')/snapshots"
+  [ -d "$dir" ] || return 0
+  find -L "$dir" -type f -name '*.gguf' 2>/dev/null | awk -v q="$quant" '
+    BEGIN { q = tolower(q); gsub(/\./, "\\.", q); re = "(^|[-_./])" q "([-./]|$)" }
+    {
+      rel = $0; sub(/^.*\/snapshots\/[^\/]+\//, "", rel)
+      n = split(rel, parts, "/"); base = parts[n]
+      if (tolower(base) ~ /^mmproj/) next
+      if (q != "" && tolower(rel) !~ re) next
+      if (!seen[rel]++) print $0
+    }'
+}
+
+hf_mmproj_files() {
+  local repo=${1%%:*} dir
+  dir="$HF_HUB_DIR/models--$(printf '%s' "$repo" | sed 's#/#--#g')/snapshots"
+  [ -d "$dir" ] || return 0
+  find -L "$dir" -type f -iname 'mmproj*.gguf' 2>/dev/null | awk -F/ '!seen[$NF]++'
+}
+
+sum_sizes() {
+  local f t=0 s
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    s=$(stat -L -f %z "$f" 2>/dev/null || echo 0)
+    t=$((t + s))
+  done
+  say "$t"
+}
+
+role_files() {
+  local m
+  m=$(role_model "$1")
+  case $m in
+    '') ;;
+    /* | ./* | ~/*) m=$(expand_tilde "$m"); [ -f "$m" ] && say "$m" ;;
+    *) hf_files "$m" ;;
+  esac
+}
+
+ls_json() {
+  local r m files bytes mm used_list unused="" f repo
+  used_list=$(mktemp)
+  {
+    for r in $(roles); do
+      m=$(role_model "$r")
+      files=$(role_files "$r")
+      printf '%s\n' "$files" | sed -E 's#/snapshots/[^/]+/#/#' >>"$used_list"
+      bytes=$(printf '%s\n' "$files" | sum_sizes)
+      mm=0
+      case $m in /* | ./* | ~/* | '') ;; *) mm=$(hf_mmproj_files "$m" | sum_sizes) ;; esac
+      jq -nc --arg role "$r" --arg model "$m" --argjson ctx "$(role_ctx "$r")" \
+        --argjson bytes "$bytes" --argjson mm "$mm" --arg files "$files" '
+        {role: $role, model: $model, ctx: $ctx, downloaded: ($bytes > 0),
+         bytes: $bytes, mmproj_bytes: $mm, files: ($files | split("\n") | map(select(. != "")))}'
+    done
+  } | jq -sc . >"$used_list.roles"
+
+  if [ -d "$HF_HUB_DIR" ]; then
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      if grep -Fxq "$(printf '%s' "$f" | sed -E 's#/snapshots/[^/]+/#/#')" "$used_list"; then continue; fi
+      repo=${f#"$HF_HUB_DIR"/models--}; repo=${repo%%/*}; repo=$(printf '%s' "$repo" | sed 's#--#/#')
+      unused+=$(jq -nc --arg repo "$repo" --arg file "$(basename "$f")" --arg path "$f" \
+        --argjson bytes "$(printf '%s\n' "$f" | sum_sizes)" '{repo: $repo, file: $file, path: $path, bytes: $bytes}')$'\n'
+    done <<<"$(find -L "$HF_HUB_DIR" -path '*/snapshots/*' -type f -name '*.gguf' ! -iname 'mmproj*' 2>/dev/null | sort)"
+  fi
+
+  jq -n --slurpfile roles "$used_list.roles" --argjson unused "$(printf '%s' "$unused" | jq -sc 'unique_by(.repo + .file)')" \
+    --arg cache "$HF_HUB_DIR" --arg ini "$MODELS_INI" \
+    --argjson suites "$(for s in $(conf_keys suite.); do jq -nc --arg k "$s" --arg v "$(conf_get "suite.$s" "")" '{($k): ($v | split(" ") | map(select(. != "")))}'; done | jq -sc 'add // {}')" \
+    '{models_ini: $ini, hf_cache: $cache, roles: $roles[0], suites: $suites, unused: $unused}'
+  rm -f "$used_list" "$used_list.roles"
+}
+
+cmd_ls() {
+  local json=0 s a
+  for a in "$@"; do case $a in --json) json=1 ;; *) die "ls: unknown option $a" ;; esac; done
+  s=$(ls_json)
+  if [ "$json" = 1 ]; then printf '%s\n' "$s"; return; fi
+
+  printf '%s%-10s %-44s %-8s %s%s\n' "$B" ROLE MODEL CTX "ON DISK" "$N"
+  local role model ctx dl bytes mm disk
+  while IFS=$'\t' read -r role model ctx dl bytes mm; do
+    [ -n "$role" ] || continue
+    if [ "$dl" = true ]; then
+      disk="$GRN$(fmt_bytes "$bytes")$N"
+      [ "$mm" = 0 ] || disk="$disk ${D}+ mmproj $(fmt_bytes "$mm")$N"
+    else
+      disk="${YEL}not downloaded${N} ${D}(corral pull $role)${N}"
+    fi
+    printf '%-10s %-44s %-8s %s\n' "$role" "$model" "$ctx" "$disk"
+  done <<<"$(jq -r '.roles[] | [.role, (if .model == "" then "-" else .model end), .ctx, .downloaded, .bytes, .mmproj_bytes] | @tsv' <<<"$s")"
+
+  local suites
+  suites=$(jq -r '.suites | to_entries | map("\(.key) = \(.value | join(" "))") | join(", ")' <<<"$s")
+  [ -z "$suites" ] || printf '\n%ssuites:%s %s\n' "$B" "$N" "$suites"
+
+  if jq -e '.unused | length > 0' <<<"$s" >/dev/null; then
+    printf '\n%sGGUFs in %s not used by any role%s\n' "$B" "$HF_HUB_DIR" "$N"
+    jq -r '.unused[] | [.repo, .file, .bytes] | @tsv' <<<"$s" | while IFS=$'\t' read -r repo file bytes; do
+      printf '  %-40s %-44s %s\n' "$repo" "$file" "$(fmt_bytes "$bytes")"
+    done
+  fi
+  printf '\n%sconfig: %s%s\n' "$D" "$MODELS_INI" "$N"
+}
+
+# ---------------------------------------------------------- router control ----
+
+start_router() {
+  if [ -f "$PLIST" ]; then
+    if launchd_loaded; then
+      launchctl kickstart "$GUI/$LABEL"
+    else
+      launchctl bootstrap "$GUI" "$PLIST"
+    fi
+  else
+    warn "launchd agent not installed (corral install); starting the router for this login session only"
+    mkdir -p "$LOG_DIR"
+    nohup "$SELF" serve >/dev/null 2>&1 &
+  fi
+}
+
+wait_router() {
+  for _ in $(seq 1 "${1:-30}"); do
+    router_alive && return 0
+    sleep 1
+  done
+  return 1
+}
+
+ensure_router() {
+  router_alive && return 0
+  local holder
+  holder=$(listen_pid "$PORT")
+  if [ -n "$holder" ] && ! is_llama_server "$holder"; then
+    die "port $PORT is held by $(proc_name "$holder") (pid $holder); free it or change port in $CORRAL_CONF"
+  fi
+  [ -n "$holder" ] || start_router
+  wait_router 30 || die "router did not come up on $BASE_URL; see: corral logs"
+  say "router: up on $BASE_URL"
+}
+
+# stop_router: stop the router and wait until it and its model children have
+# exited (it closes its port first, then unloads the children).
+stop_router() {
+  local pid kids p alive
+  pid=$(listen_pid "$PORT")
+  kids=""
+  [ -z "$pid" ] || kids=$(pgrep -P "$pid" 2>/dev/null | xargs || true)
+  if launchd_loaded; then launchctl bootout "$GUI/$LABEL" 2>/dev/null || true; fi
+  if [ -n "$pid" ] && is_llama_server "$pid"; then kill -TERM "$pid" 2>/dev/null || true; fi
+  for _ in $(seq 1 30); do
+    alive=""
+    for p in $pid $kids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+    [ -n "$alive" ] || return 0
+    sleep 1
+  done
+  die "still running after 30s: pid$alive"
+}
+
+# wait_state ROLE WANT: poll until ROLE reaches WANT (loaded | unloaded).
+wait_state() {
+  local r=$1 want=$2 t0 st el
+  t0=$(date +%s)
+  while :; do
+    st=$(role_state "$r")
+    el=$(($(date +%s) - t0))
+    case $st in
+      "$want") [ -t 1 ] && printf '\r\033[K'; say "$r: $want ($(fmt_dur "$el"))"; return 0 ;;
+      failed)
+        [ -t 1 ] && printf '\r\033[K'
+        warn "$r failed to load; last log lines:"
+        tail -n 20 "$ROUTER_LOG" >&2 2>/dev/null || true
+        return 1 ;;
+    esac
+    if [ "$want" = loaded ] && [ "$st" = unloaded ] && [ "$el" -gt 5 ]; then
+      warn "$r went back to unloaded; see: corral logs $r"
+      return 1
+    fi
+    [ "$el" -lt "$LOAD_TIMEOUT" ] || { warn "$r: still $st after ${el}s"; return 1; }
+    [ -t 1 ] && printf '\r\033[K%s: %s %s' "$r" "$st" "$(fmt_dur "$el")"
+    sleep 1
+  done
+}
+
+load_role() {
+  local r=$1 st resp
+  st=$(role_state "$r")
+  case $st in
+    loaded) say "$r: already loaded"; return 0 ;;
+    loading) ;;
+    sleeping)
+      # A sleeping instance wakes on its next task; a one-token request is one.
+      curl -s -m "$LOAD_TIMEOUT" -o /dev/null -H 'Content-Type: application/json' \
+        -d "$(jq -nc --arg m "$r" '{model: $m, max_tokens: 1, messages: [{role: "user", content: "hi"}]}')" \
+        "$BASE_URL/v1/chat/completions" &
+      ;;
+    missing) die "router does not list '$r'; run: corral restart" ;;
+    *)
+      resp=$(api_post /models/load "$(jq -nc --arg m "$r" '{model: $m}')") || die "load request for $r failed"
+      jq -e '.success == true' <<<"$resp" >/dev/null 2>&1 || die "load $r: $(jq -r '.error.message // .' <<<"$resp" 2>/dev/null || say "$resp")"
+      ;;
+  esac
+  wait_state "$r" loaded
+}
+
+cmd_up() {
+  local target=${1:-default} list r rc=0
+  list=$(resolve_target "$target")
+  ensure_router
+  for r in $list; do load_role "$r" || rc=1; done
+  return "$rc"
+}
+
+cmd_down() {
+  if [ $# -gt 0 ]; then
+    local r=$1 st resp
+    is_role "$r" || die "no role named '$r' (roles: $(roles | xargs))"
+    router_alive || { say "router not running; nothing is loaded"; return 0; }
+    st=$(role_state "$r")
+    case $st in unloaded | missing) say "$r: not loaded"; return 0 ;; esac
+    resp=$(api_post /models/unload "$(jq -nc --arg m "$r" '{model: $m}')") || die "unload request for $r failed"
+    jq -e '.success == true' <<<"$resp" >/dev/null 2>&1 || die "unload $r: $(jq -r '.error.message // .' <<<"$resp" 2>/dev/null)"
+    wait_state "$r" unloaded
+    return
+  fi
+  if [ -z "$(listen_pid "$PORT")" ] && ! launchd_loaded; then
+    say "router: not running"
+    return 0
+  fi
+  stop_router
+  say "router: stopped, all models unloaded"
+  say "${D}clients on $BASE_URL get no answer until \`corral up\` (or your next login)${N}"
+}
+
+cmd_restart() {
+  if launchd_loaded; then
+    launchctl kickstart -k "$GUI/$LABEL"
+  else
+    [ -z "$(listen_pid "$PORT")" ] || stop_router
+    start_router
+  fi
+  wait_router 30 || die "router did not come back; see: corral logs"
+  say "router: restarted on $BASE_URL"
+}
+
+cmd_logs() {
+  local follow=0 role="" port="" a
+  for a in "$@"; do
+    case $a in -f | --follow) follow=1 ;; -*) die "logs: unknown option $a" ;; *) role=$a ;; esac
+  done
+  [ -f "$ROUTER_LOG" ] || die "no log yet at $ROUTER_LOG"
+  if [ -z "$role" ]; then
+    if [ "$follow" = 1 ]; then exec tail -n 50 -F "$ROUTER_LOG"; else exec tail -n 100 "$ROUTER_LOG"; fi
+  fi
+  is_role "$role" || die "no role named '$role' (roles: $(roles | xargs))"
+  router_alive && port=$(models_json | jq -r --arg r "$role" '
+    .data[] | select(.id == $r) | (.status.args // []) as $a | ($a | index("--port")) as $i
+    | if $i == null then empty else $a[$i + 1] end')
+  # Child lines carry a "[ port]" prefix; router lines name the model.
+  local re="name=$role([ ,]|\$)|model=$role([ ,]|\$)"
+  [ -z "$port" ] || [ "$port" = 0 ] || re="$re|^\\[ *$port\\]"
+  if [ "$follow" = 1 ]; then
+    tail -n 2000 -F "$ROUTER_LOG" | grep -E --line-buffered "$re"
+  else
+    grep -E "$re" "$ROUTER_LOG" | tail -n 100 || true
+  fi
+}
+
+cmd_pull() {
+  [ $# -eq 1 ] || die "usage: corral pull <role>"
+  is_role "$1" || die "no role named '$1' (roles: $(roles | xargs))"
+  local m
+  m=$(role_model "$1")
+  case $m in
+    '') die "role $1 has no hf-repo or model in $MODELS_INI" ;;
+    /* | ./* | ~/*) say "$1 uses a local file ($m); nothing to pull"; return 0 ;;
+  esac
+  command -v llama >/dev/null || die "the 'llama' CLI is not on PATH (brew install llama.cpp)"
+  say "pulling $m for role $1"
+  llama download -hf "$m"
+  ! router_alive || api_get '/models?reload=1' >/dev/null || true
+  say "$1: downloaded ($(fmt_bytes "$(role_files "$1" | sum_sizes)"))"
+}
+
+cmd_alias() {
+  [ $# -eq 2 ] || die "usage: corral alias <role> <hf-user/repo[:quant] | /path/model.gguf>"
+  local role=$1 spec=$2 old new key drop isnew=0
+  case $role in *[!A-Za-z0-9._-]* | '' | '*') die "role names may use letters, digits, '.', '_' and '-'" ;; esac
+  case $spec in
+    /* | ~/* | ./* | ../* | *.gguf)
+      spec=$(expand_tilde "$spec")
+      case $spec in /*) ;; *) spec="$(pwd)/${spec#./}" ;; esac
+      [ -f "$spec" ] || warn "$spec does not exist (yet)"
+      key=$K_MODEL drop=$K_HF ;;
+    */*) key=$K_HF drop=$K_MODEL ;;
+    *) die "expected hf-user/repo[:quant] or an absolute path to a .gguf, got '$spec'" ;;
+  esac
+  is_role "$role" || isnew=1
+  old=$(cat "$MODELS_INI")
+  new=$(ini_edit "$role" "$drop" <"$MODELS_INI" | ini_edit "$role" "$key" "$spec")
+  if [ "$old" = "$new" ]; then say "$role already points at $spec"; return 0; fi
+  diff -u --label "models.ini (before)" --label "models.ini (after)" <(printf '%s\n' "$old") <(printf '%s\n' "$new") || true
+  ini_write "$new"
+  say "$role -> $spec"
+  if router_alive; then
+    api_get '/models?reload=1' >/dev/null 2>&1 && say "router: reloaded presets (a running $role was unloaded; it reloads on next request)"
+  fi
+  [ -n "$(role_files "$role")" ] || say "not downloaded yet: corral pull $role"
+  if [ "$isnew" = 1 ]; then
+    say "new role: tune ctx-size and sampling in $MODELS_INI, then run: corral sync"
+  fi
+}
+
+cmd_open() {
+  ensure_router
+  open "$BASE_URL/"
+}
+
+# ---------------------------------------------------------------- harness ----
+# One render function per harness. Each reads the harness's current config on
+# stdin and prints the new config; $1 is roles_json. Adding a harness means
+# adding harness_<name>_path and harness_<name>_render and listing <name> under
+# `harnesses` in corral.conf.
+
+harness_opencode_path() { say "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json"; }
+
+harness_opencode_render() {
+  jq --arg url "$BASE_URL/v1" --argjson roles "$1" \
+    --arg main "$(conf_get harness.model "")" --arg small "$(conf_get harness.small-model "")" '
+    .provider = (.provider // {})
+    | .provider["llama.cpp"] = (
+        (.provider["llama.cpp"] // {}) as $p
+        | $p
+        | .npm = (.npm // "@ai-sdk/openai-compatible")
+        | .name = (.name // "llama-server (local)")
+        | .options = ((.options // {}) + {baseURL: $url})
+        | .models = (reduce $roles[] as $r ({};
+            .[$r.role] = ((($p.models // {})[$r.role] // {})
+              + {name: "\($r.role) (local)", limit: {context: $r.ctx, output: $r.output}}))))
+    | if $main != "" then .model = "llama.cpp/\($main)" else . end
+    | if $small != "" then .small_model = "llama.cpp/\($small)" else . end'
+}
+
+# harness_state NAME ROLES: prints "path<TAB>status" (status: ok | stale | missing | invalid)
+harness_state() {
+  local h=$1 path cur new
+  path=$("harness_${h}_path")
+  if [ ! -f "$path" ]; then printf '%s\tmissing\n' "$path"; return; fi
+  cur=$(jq . "$path" 2>/dev/null) || { printf '%s\tinvalid\n' "$path"; return; }
+  new=$(printf '%s\n' "$cur" | "harness_${h}_render" "$2")
+  if [ "$cur" = "$new" ]; then printf '%s\tok\n' "$path"; else printf '%s\tstale\n' "$path"; fi
+}
+
+cmd_sync() {
+  local a h path cur new rj bak
+  for a in "$@"; do
+    case $a in --dry-run | -n) DRY_RUN=1 ;; --yes | -y) ASSUME_YES=1 ;; *) die "sync: unknown option $a" ;; esac
+  done
+  rj=$(roles_json)
+  for h in $HARNESSES; do
+    type "harness_${h}_render" >/dev/null 2>&1 || { warn "no renderer for harness '$h'; skipping"; continue; }
+    path=$("harness_${h}_path")
+    if [ -f "$path" ]; then
+      cur=$(jq . "$path" 2>/dev/null) || { warn "$h: $path is not plain JSON; not touching it"; continue; }
+    else
+      cur='{}'
+    fi
+    new=$(printf '%s\n' "$cur" | "harness_${h}_render" "$rj")
+    if [ "$cur" = "$new" ]; then say "$h: up to date ($path)"; continue; fi
+    say "$h: $path"
+    diff -u --label "$path (current, as jq prints it)" --label "$path (after sync)" \
+      <(printf '%s\n' "$cur") <(printf '%s\n' "$new") || true
+    [ "$DRY_RUN" = 0 ] || { say "(dry run: not written)"; continue; }
+    confirm "write $path?" || { say "$h: skipped"; continue; }
+    mkdir -p "$(dirname "$path")"
+    if [ -f "$path" ]; then
+      bak="$path.corral-bak.$(date +%Y%m%d-%H%M%S)"
+      cp -p "$path" "$bak"
+      say "backup: $bak"
+    fi
+    printf '%s\n' "$new" >"$path"
+    say "$h: written"
+  done
+}
+
+# ---------------------------------------------------------------- install ----
+
+bin_dir() {
+  case ":$PATH:" in *":$HOME/.local/bin:"*) say "$HOME/.local/bin" ;; *) say "/opt/homebrew/bin" ;; esac
+}
+
+render_plist() {
+  local server path_env env_extra="" v
+  server=$(command -v llama-server) || die "llama-server not found (brew install llama.cpp)"
+  path_env="$(dirname "$server"):/usr/bin:/bin:/usr/sbin:/sbin"
+  # Carry over cache/config locations the shell has set, so the router sees
+  # the same models and config as `corral` does.
+  for v in XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME HF_HOME HF_HUB_CACHE LLAMA_CACHE CORRAL_CONFIG_DIR; do
+    if [ -n "${!v:-}" ]; then env_extra+="    <key>$v</key><string>${!v}</string>"$'\n'; fi
+  done
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Written by \`corral install\`. The router reads its settings from $CONFIG_DIR. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$SELF</string>
+    <string>serve</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <!-- Interactive: no background CPU/IO throttling, which would slow inference. -->
+  <key>ProcessType</key><string>Interactive</string>
+  <key>WorkingDirectory</key><string>$CONFIG_DIR</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$path_env</string>
+${env_extra}  </dict>
+  <key>StandardOutPath</key><string>$LOG_DIR/launchd.log</string>
+  <key>StandardErrorPath</key><string>$LOG_DIR/launchd.log</string>
+</dict>
+</plist>
+EOF
+}
+
+# link_file SRC DEST: make DEST a symlink to SRC, backing up a different file.
+link_file() {
+  local src=$1 dest=$2 bak
+  if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then say "ok      $dest -> $src"; return 0; fi
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    if [ -f "$dest" ] && ! [ -L "$dest" ]; then diff -u "$dest" "$src" || true; fi
+    [ "$DRY_RUN" = 0 ] || { say "would replace $dest with a symlink to $src"; return 0; }
+    confirm "replace $dest with a symlink to $src (old file kept as backup)?" || { say "skipped $dest"; return 0; }
+    bak="$dest.corral-bak.$(date +%Y%m%d-%H%M%S)"
+    mv "$dest" "$bak"
+    say "backup: $bak"
+  fi
+  [ "$DRY_RUN" = 0 ] || { say "would link $dest -> $src"; return 0; }
+  mkdir -p "$(dirname "$dest")"
+  ln -s "$src" "$dest"
+  say "linked  $dest -> $src"
+}
+
+cmd_install() {
+  local a bindir plist_new
+  for a in "$@"; do
+    case $a in --yes | -y) ASSUME_YES=1 ;; --dry-run | -n) DRY_RUN=1 ;; *) die "install: unknown option $a" ;; esac
+  done
+  command -v llama-server >/dev/null || die "llama-server not found (brew install llama.cpp)"
+  command -v jq >/dev/null || die "jq not found"
+
+  say "${B}1. command${N}"
+  bindir=$(bin_dir)
+  link_file "$REPO_DIR/bin/corral" "$bindir/corral"
+
+  # Symlinks, not copies: `corral alias` and hand edits land in the repo, under version control.
+  say "${B}2. config ($CONFIG_DIR)${N}"
+  link_file "$REPO_CONF_DIR/models.ini" "$CONFIG_DIR/models.ini"
+  link_file "$REPO_CONF_DIR/corral.conf" "$CONFIG_DIR/corral.conf"
+  [ "$DRY_RUN" = 1 ] || { MODELS_INI="$CONFIG_DIR/models.ini"; CORRAL_CONF="$CONFIG_DIR/corral.conf"; }
+  [ "$DRY_RUN" = 1 ] || mkdir -p "$LOG_DIR"
+
+  say "${B}3. launchd agent ($PLIST)${N}"
+  plist_new=$(render_plist)
+  if [ -f "$PLIST" ] && [ "$(cat "$PLIST")" = "$plist_new" ] && launchd_loaded; then
+    say "ok      $LABEL loaded"
+  else
+    if [ -f "$PLIST" ]; then
+      diff -u --label "$PLIST (current)" --label "$PLIST (new)" "$PLIST" <(printf '%s\n' "$plist_new") || true
+    else
+      printf '%s\n' "$plist_new"
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+      say "(dry run: not written)"
+    elif confirm "install and start launchd agent $LABEL (router on $BASE_URL, starts at login)?"; then
+      local holder
+      holder=$(listen_pid "$PORT")
+      if [ -n "$holder" ] && ! launchd_loaded; then
+        die "port $PORT is already held by $(proc_name "$holder") (pid $holder); stop it first"
+      fi
+      mkdir -p "$(dirname "$PLIST")"
+      printf '%s\n' "$plist_new" >"$PLIST"
+      if launchd_loaded; then launchctl bootout "$GUI/$LABEL" 2>/dev/null || true; sleep 1; fi
+      launchctl bootstrap "$GUI" "$PLIST"
+      if wait_router 30; then say "router: up on $BASE_URL"; else warn "router not answering yet; see: corral logs"; fi
+    else
+      say "skipped launchd agent"
+    fi
+  fi
+
+  say "${B}4. harness configs${N}"
+  if [ "$DRY_RUN" = 1 ]; then cmd_sync --dry-run; else cmd_sync; fi
+
+  say ""
+  say "next: corral doctor   (corral ps to see what's running)"
+}
+
+cmd_uninstall() {
+  local a f bindir
+  for a in "$@"; do case $a in --yes | -y) ASSUME_YES=1 ;; *) die "uninstall: unknown option $a" ;; esac; done
+  confirm "stop the router, remove the launchd agent, config symlinks and the corral command?" || exit 1
+  if launchd_loaded; then launchctl bootout "$GUI/$LABEL" 2>/dev/null || true; fi
+  [ ! -f "$PLIST" ] || { rm -f "$PLIST"; say "removed $PLIST"; }
+  for f in models.ini corral.conf; do
+    if [ -L "$CONFIG_DIR/$f" ] && [ "$(readlink "$CONFIG_DIR/$f")" = "$REPO_CONF_DIR/$f" ]; then
+      rm -f "$CONFIG_DIR/$f"; say "removed $CONFIG_DIR/$f (symlink)"
+    fi
+  done
+  for bindir in "$HOME/.local/bin" /opt/homebrew/bin; do
+    if [ -L "$bindir/corral" ] && [ "$(readlink "$bindir/corral")" = "$REPO_DIR/bin/corral" ]; then
+      rm -f "$bindir/corral"; say "removed $bindir/corral"
+    fi
+  done
+  say "left alone: harness configs (backups next to them as *.corral-bak.*), logs in $LOG_DIR, models in $HF_HUB_DIR"
+}
+
+cmd_serve() {
+  command -v llama-server >/dev/null || die "llama-server not found on PATH ($PATH)"
+  mkdir -p "$LOG_DIR"
+  if [ ! -t 1 ]; then
+    if [ -f "$ROUTER_LOG" ] && [ "$(stat -f %z "$ROUTER_LOG")" -gt $((50 * 1024 * 1024)) ]; then
+      mv -f "$ROUTER_LOG" "$ROUTER_LOG.1"
+    fi
+    exec >>"$ROUTER_LOG" 2>&1
+  fi
+  printf '=== corral serve %s | %s | %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" \
+    "$(llama-server --version 2>&1 | head -n1)" "$MODELS_INI"
+  cd "$(dirname "$MODELS_INI")"
+  exec llama-server --models-preset "$MODELS_INI" --host "$HOST" --port "$PORT" \
+    --models-max "$MODELS_MAX" --models-memory-margin "$MEMORY_MARGIN"
+}
+
+# ----------------------------------------------------------------- doctor ----
+
+DOC_FAIL=0
+ok() { printf '  %s✓%s %s\n' "$GRN" "$N" "$*"; }
+bad() { printf '  %s✗%s %s\n' "$RED" "$N" "$*"; DOC_FAIL=1; }
+meh() { printf '  %s!%s %s\n' "$YEL" "$N" "$*"; }
+
+# Keys llama-server accepts in a preset: every flag spelling and env name from
+# --help, plus the preset-only options.
+allowed_preset_keys() {
+  {
+    llama-server --help 2>&1 | grep -oE '(^|[ ,])-{1,2}[A-Za-z0-9][A-Za-z0-9-]*' | sed -E 's/^[ ,]*-+//'
+    llama-server --help 2>&1 | grep -oE '(LLAMA_[A-Z0-9_]+|HF_TOKEN)'
+    printf '%s\n' version load-on-startup stop-timeout dedup-cache-models
+  } | sort -u
+}
+
+cmd_doctor() {
+  local v p r m s f h st path rj allowed bad_keys rpid="" exe holder
+  say "${B}binaries${N}"
+  if v=$(llama-server --version 2>&1 | head -n1) && command -v llama-server >/dev/null; then
+    ok "llama-server: $(command -v llama-server) ($v)"
+  else bad "llama-server not on PATH (brew install llama.cpp)"; fi
+  for p in jq curl lsof llama; do
+    if command -v "$p" >/dev/null; then ok "$p: $(command -v "$p")"; else bad "$p not on PATH"; fi
+  done
+  if p=$(command -v corral 2>/dev/null) && [ -n "$p" ]; then ok "corral on PATH: $p"
+  else bad "corral not on PATH (run ./install.sh)"; fi
+
+  say "${B}config${N}"
+  for f in "$MODELS_INI" "$CORRAL_CONF"; do
+    if [ ! -e "$f" ]; then bad "missing $f"
+    elif [ -L "$f" ]; then ok "$f -> $(readlink "$f")"
+    elif [ "${f#"$REPO_CONF_DIR"}" != "$f" ]; then meh "using repo copy $f (not installed; run corral install)"
+    else ok "$f (regular file, not under version control)"; fi
+  done
+  allowed=$(allowed_preset_keys)
+  bad_keys=$(awk '/^[[:space:]]*[;#\[]/ { next } { i = index($0, "="); if (i) { k = substr($0, 1, i - 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); print k } }' "$MODELS_INI" |
+    sort -u | grep -Fxv -f <(printf '%s\n' "$allowed") || true)
+  if [ -z "$bad_keys" ]; then ok "models.ini: all keys known to llama-server"
+  else bad "models.ini: unknown keys (router will refuse to start): $(printf '%s' "$bad_keys" | xargs)"; fi
+  if [ -z "$(roles)" ]; then bad "models.ini defines no roles"; fi
+  for r in $(roles); do
+    m=$(role_model "$r")
+    if [ -z "$m" ]; then bad "role $r: no hf-repo or model"; continue; fi
+    s=$(role_files "$r" | sum_sizes)
+    if [ "$s" -gt 0 ]; then ok "role $r: $m ($(fmt_bytes "$s") on disk)"
+    else meh "role $r: $m not downloaded; the first request would download it (corral pull $r)"; fi
+    [ -n "$(ini_get "$r" "$K_CTX")" ] || meh "role $r: no ctx-size; harness limits fall back to 32768"
+  done
+  for s in $(conf_keys suite.); do
+    for r in $(conf_get "suite.$s" ""); do is_role "$r" || bad "suite $s: unknown role $r"; done
+  done
+  for s in harness.model harness.small-model; do
+    r=$(conf_get "$s" "")
+    [ -z "$r" ] || is_role "$r" || bad "corral.conf $s = $r is not a role"
+  done
+  case $PORT in *[!0-9]*) bad "port '$PORT' is not a number" ;; esac
+  if [ "$PORT" -ge "$BLOCK_LO" ] && [ "$PORT" -le "$BLOCK_HI" ]; then ok "port $PORT is in the reserved block $BLOCK_LO-$BLOCK_HI"
+  else meh "port $PORT is outside the reserved block $BLOCK_LO-$BLOCK_HI"; fi
+  case $HOST in 127.0.0.1 | localhost | ::1) ok "host $HOST (loopback only)" ;; *) meh "host $HOST is not loopback; the router has no API key" ;; esac
+
+  say "${B}router${N}"
+  holder=$(listen_pid "$PORT")
+  if router_alive; then
+    rpid=$holder
+    exe=$(lsof -a -p "$rpid" -d txt -Fn 2>/dev/null | awk '/^n/ { print substr($0, 2); exit }' || true)
+    ok "router answering on $BASE_URL (pid $rpid)"
+    if [ -n "$exe" ] && [ ! -x "$exe" ]; then bad "router binary $exe is gone (llama.cpp upgraded?); run: corral restart"
+    elif [ -n "$exe" ]; then ok "router binary $exe"; fi
+    if [ "$(role_state "$(roles | head -n1)")" = missing ]; then bad "router does not list the roles in models.ini; run: corral restart"; fi
+  elif [ -n "$holder" ]; then
+    bad "port $PORT held by $(proc_name "$holder") (pid $holder), which is not answering as the router"
+  else
+    meh "router not running (corral up)"
+  fi
+  if [ -f "$PLIST" ]; then
+    if launchd_loaded; then ok "launchd agent $LABEL loaded"; else meh "launchd agent installed but not loaded (corral up)"; fi
+    if ! grep -q "<string>$SELF</string>" "$PLIST"; then meh "launchd agent runs a different corral than $SELF (corral install to update)"; fi
+  else
+    meh "launchd agent not installed (corral install)"
+  fi
+  local lp lpids=""
+  lpids=$(pgrep -x llama-server 2>/dev/null | xargs || true)
+  for p in $lpids; do
+    for lp in $(lsof -nP -a -p "$p" -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { n = split($9, a, ":"); print a[n] }' | sort -u); do
+      if [ "$lp" -ge "$BLOCK_LO" ] && [ "$lp" -le "$BLOCK_HI" ]; then :
+      elif [ "$lp" -ge 49152 ] && [ "$(ps -o ppid= -p "$p" | tr -d ' ')" = "${rpid:-x}" ]; then :
+      else bad "llama-server pid $p listens on port $lp, outside the block and not a router child"; fi
+    done
+  done
+  holder=$(listen_pid 8080)
+  if [ -n "$holder" ]; then meh "something listens on 8080: $(proc_name "$holder") (pid $holder)"; else ok "nothing on 8080"; fi
+
+  say "${B}harnesses${N}"
+  rj=$(roles_json)
+  for h in $HARNESSES; do
+    if ! type "harness_${h}_render" >/dev/null 2>&1; then bad "$h: no renderer in corral"; continue; fi
+    IFS=$'\t' read -r path st <<<"$(harness_state "$h" "$rj")"
+    case $st in
+      ok) ok "$h: $path points at $BASE_URL/v1 with roles $(roles | xargs)" ;;
+      stale) bad "$h: $path is out of date (corral sync --dry-run to see the diff)" ;;
+      missing) bad "$h: $path does not exist (corral sync)" ;;
+      invalid) bad "$h: $path is not plain JSON" ;;
+    esac
+  done
+  if echo " $HARNESSES " | grep -q ' opencode '; then
+    f="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.jsonc"
+    if [ -f "$f" ] && grep -qE '"(model|small_model|provider)"' "$f"; then
+      meh "$f also sets model/provider keys, which may override opencode.json"
+    fi
+  fi
+  return "$DOC_FAIL"
+}
+
+# ------------------------------------------------------------------- help ----
+
+cmd_help() {
+  local cdir ldir
+  cdir=$(tildify "$CONFIG_DIR") ldir=$(tildify "$LOG_DIR")
+  cat <<EOF
+corral $CORRAL_VERSION: local llama.cpp models behind one port
+
+An always-on llama-server router (launchd) listens on $BASE_URL.
+Clients use the OpenAI API at $BASE_URL/v1 with "model" set to a ROLE
+name (e.g. "coder"). A model loads on its first request and sleeps when idle.
+
+usage: corral <command> [args]
+
+  ps [--json]           router, roles (status, pid, port, memory, uptime) and
+                        everything listening on ports $BLOCK_LO-$BLOCK_HI
+  ls [--json]           roles, their models, what's downloaded; unused GGUFs
+  up [role|suite]       start the router if needed and preload; default suite
+                        is "default". Safe to repeat
+  down [role]           unload one role; with no role, stop the router and free
+                        all memory (stays down until \`corral up\` or next login)
+  restart               restart the router (after editing models.ini or
+                        corral.conf, or after \`brew upgrade llama.cpp\`)
+  logs [-f] [role]      router log, or only one role's lines
+  pull <role>           download a role's model without loading it
+  alias <role> <user/repo[:quant] | /path/model.gguf>
+                        point a role (new or existing) at a different model
+  open                  open the llama-server web UI
+  sync [--dry-run]      write harness configs (opencode) from models.ini
+  doctor                check binaries, config, port, launchd, harness configs
+  install [--dry-run]   symlink config into $cdir, install the launchd
+                        agent, sync harnesses (asks before each change; --yes)
+  uninstall             remove the launchd agent, symlinks and command
+  help                  this text
+
+config:
+  $cdir/models.ini   llama-server --models-preset file: one [section]
+                      per role; keys are llama-server flags without "--"
+  $cdir/corral.conf  port, suites, router limits, harness wiring
+  logs: $ldir/router.log
+
+roles: $(roles 2>/dev/null | xargs)
+EOF
+}
+
+# ------------------------------------------------------------------- main ----
+
+main() {
+  local cmd=${1:-help}
+  [ $# -eq 0 ] || shift
+  [ -f "$MODELS_INI" ] || die "no models.ini at $MODELS_INI"
+  load_conf
+  case $cmd in
+    ps | status) cmd_ps "$@" ;;
+    ls | list) cmd_ls "$@" ;;
+    up | start) cmd_up "$@" ;;
+    down | stop) cmd_down "$@" ;;
+    restart) cmd_restart ;;
+    logs | log) cmd_logs "$@" ;;
+    pull) cmd_pull "$@" ;;
+    alias) cmd_alias "$@" ;;
+    open) cmd_open ;;
+    sync) cmd_sync "$@" ;;
+    doctor) cmd_doctor ;;
+    install) cmd_install "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    serve) cmd_serve ;;
+    help | -h | --help) cmd_help ;;
+    version | --version) say "corral $CORRAL_VERSION" ;;
+    *) die "unknown command '$cmd' (corral help)" ;;
+  esac
+}
+
+main "$@"
