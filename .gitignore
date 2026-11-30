@@ -1,3 +1,6 @@
 *.ranch-bak.*
 *.ranch-tmp
 .DS_Store
+
+config/hosts/*
+!config/hosts/.gitkeep
