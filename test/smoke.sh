@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Smoke test: `corral doctor`, then one chat request through the router to a
-# role (default: harness.model from corral.conf). Loads the model if needed.
+# Smoke test: `ranch doctor`, then one chat request through the router to a
+# role (default: harness.model from ranch.conf). Loads the model if needed.
 # Usage: test/smoke.sh [role]
 set -euo pipefail
-corral="$(cd "$(dirname "$0")/.." && pwd)/bin/corral"
+ranch="$(cd "$(dirname "$0")/.." && pwd)/bin/ranch"
 
-echo "== corral doctor"
-"$corral" doctor
+echo "== ranch doctor"
+"$ranch" doctor
 
-url=$("$corral" ps --json | jq -r .router.url)
+url=$("$ranch" ps --json | jq -r .router.url)
 role=${1:-$(awk -F= '/^[[:space:]]*harness\.model[[:space:]]*=/ { gsub(/[[:space:]]/, "", $2); print $2 }' \
-  "$(dirname "$corral")/../config/corral.conf")}
+  "$(dirname "$ranch")/../config/ranch.conf")}
 role=${role:-coder}
 
 echo "== chat request to role '$role' via $url (first one includes the model load)"

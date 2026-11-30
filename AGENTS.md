@@ -1,13 +1,13 @@
 # AGENTS.md
 
 Notes for coding agents working on this repo. Users of the tool only need
-`corral help`.
+`ranch help`.
 
 ## What this is
-`bin/corral` is a single bash script (plus `jq`, `curl`, `lsof`, `launchctl`)
+`bin/ranch` is a single bash script (plus `jq`, `curl`, `lsof`, `launchctl`)
 that wraps llama.cpp's `llama-server` **router mode**. It adds no model
 swapping or proxying of its own: the router already loads, unloads and routes
-by the request's `model` field. corral renders config, manages the launchd
+by the request's `model` field. ranch renders config, manages the launchd
 agent, and reports status.
 
 ## Ground rules
@@ -18,11 +18,11 @@ agent, and reports status.
   with a reason next to it.
 - **models.ini stays native llama-server format.** Unknown keys make the
   router refuse to start (`option 'x' not recognized in preset`). Anything
-  corral-specific goes in `corral.conf`. `corral doctor` checks keys against
+  ranch-specific goes in `ranch.conf`. `ranch doctor` checks keys against
   `llama-server --help`.
 - **Roles are the public interface.** `models.ini` sections are role names,
   and harnesses only ever see role names. Don't put model names into harness
-  configs: `corral alias` must keep working without a `corral sync`.
+  configs: `ranch alias` must keep working without a `ranch sync`.
 - **Agent-neutral.** Config lives in `${XDG_CONFIG_HOME:-~/.config}/llama`,
   never under `~/.claude` or another agent's directory.
 - **Ports.** The router uses 41100; 41101–41199 are reserved. Never default to
@@ -43,29 +43,29 @@ agent, and reports status.
 - `[*]` in models.ini is the global section. `sleep-idle-seconds` set there
   reaches every child.
 - The router CLI flags `--models-max` and `--models-memory-margin` are removed
-  from presets, which is why they live in corral.conf.
+  from presets, which is why they live in ranch.conf.
 - Children bind `127.0.0.1` on a port from `bind(0)`, i.e. the macOS ephemeral
   range 49152–65535.
 - Children inherit the router's binary path. After `brew upgrade llama.cpp`
-  the old Cellar path disappears, so restart the router (`corral doctor`
+  the old Cellar path disappears, so restart the router (`ranch doctor`
   detects this).
 - Docs: `tools/server/README.md` in the llama.cpp repo ("Using multiple
   models"). Source: `tools/server/server-models.cpp`.
 
 ## Testing
-- `make smoke`: `corral doctor`, then one chat completion through the
+- `make smoke`: `ranch doctor`, then one chat completion through the
   `coder` role. It loads a ~30 GB model, so expect a few seconds to a few
   minutes on first run.
 - Try config edits against a scratch copy:
-  `CORRAL_CONFIG_DIR=/tmp/x bin/corral ...` uses `/tmp/x/models.ini` and
-  `/tmp/x/corral.conf`.
+  `RANCH_CONFIG_DIR=/tmp/x bin/ranch ...` uses `/tmp/x/models.ini` and
+  `/tmp/x/ranch.conf`.
 
 ## Layout
 ```
-bin/corral          the CLI
+bin/ranch           the CLI
 config/models.ini   llama-server presets, one section per role (symlinked into ~/.config/llama)
-config/corral.conf  port, suites, router limits, harness wiring (symlinked too)
-install.sh          runs `corral install`
+config/ranch.conf   port, suites, router limits, harness wiring (symlinked too)
+install.sh          runs `ranch install`
 test/smoke.sh       doctor + one request
 docs/kickoff.md     original design brief and the decisions behind it
 ```

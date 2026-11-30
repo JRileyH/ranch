@@ -1,3 +1,3 @@
-*.corral-bak.*
-*.corral-tmp
+*.ranch-bak.*
+*.ranch-tmp
 .DS_Store
