@@ -32,6 +32,12 @@ agent, and reports status.
   Back up files before overwriting them.
 - **Every command prints something useful with no flags.** Anything an agent
   might parse gets `--json`.
+- **Animation only on a terminal.** Spinners and progress bars redraw one live
+  line (`ui_begin` / `ui_spin` / `ui_end`, `spin_until`, `bar`) and only when
+  stdout is a TTY (`ANIM=1`). Piped output stays plain: no `\r`, no escape
+  codes, downloads print a line per 10%. `die`/`warn` clear the live line
+  first. Don't print to stdout between `ui_begin` and `ui_end` except through
+  `ui_spin`. Animation loops must not fork per frame (`bar` sets `$BAR`).
 
 ## Router facts (llama.cpp build 12359 / b1b770d90; re-check after upgrades)
 - Endpoints: `GET /models` (per model: `status.value` is
@@ -46,6 +52,16 @@ agent, and reports status.
   from presets, which is why they live in ranch.conf.
 - Children bind `127.0.0.1` on a port from `bind(0)`, i.e. the macOS ephemeral
   range 49152–65535.
+- A download triggered by a first request shows as `loading`, not
+  `downloading`: the child fetches the files. `memory.*.devices[]` entries
+  with `kind: device` carry `total`, the Metal budget (`ranch ps` gauge).
+- Downloads (`llama download` and the router alike) fetch all of a model's
+  files concurrently, each into `<cache>/models--org--repo/blobs/<sha256>`
+  `.downloadInProgress`, renamed to `blobs/<sha256>` when done. Interrupted
+  partials resume. The sha256 is `lfs.oid` in the HF tree API, which is how
+  `ranch` gets totals for its progress bar. Cache dir order: `LLAMA_CACHE`,
+  `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, `HF_HOME/hub`,
+  `XDG_CACHE_HOME/huggingface/hub` (`common/hf-cache.cpp`).
 - Children inherit the router's binary path. After `brew upgrade llama.cpp`
   the old Cellar path disappears, so restart the router (`ranch doctor`
   detects this).

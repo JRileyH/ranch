@@ -34,7 +34,9 @@ RANCH_CONF="$CONFIG_DIR/ranch.conf"
 [ -e "$MODELS_INI" ] || MODELS_INI="$REPO_CONF_DIR/models.ini"
 [ -e "$RANCH_CONF" ] || RANCH_CONF="$REPO_CONF_DIR/ranch.conf"
 
-HF_HUB_DIR="${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}"
+# Model cache, resolved in the same order as llama.cpp (common/hf-cache.cpp).
+HF_HUB_DIR="${LLAMA_CACHE:-${HF_HUB_CACHE:-${HUGGINGFACE_HUB_CACHE:-${HF_HOME:+$HF_HOME/hub}}}}"
+[ -n "$HF_HUB_DIR" ] || HF_HUB_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/huggingface/hub"
 GUI="gui/$(id -u)"
 BLOCK_LO=41100
 BLOCK_HI=41199
@@ -49,14 +51,140 @@ K_NPRED="n-predict,predict,n,LLAMA_ARG_N_PREDICT"
 # ----------------------------------------------------------------- output ----
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
-  B=$'\033[1m' D=$'\033[2m' RED=$'\033[31m' GRN=$'\033[32m' YEL=$'\033[33m' N=$'\033[0m'
+  B=$'\033[1m' D=$'\033[2m' RED=$'\033[31m' GRN=$'\033[32m' YEL=$'\033[33m' CYN=$'\033[36m'
+  GRY=$'\033[90m' N=$'\033[0m'
 else
-  B='' D='' RED='' GRN='' YEL='' N=''
+  B='' D='' RED='' GRN='' YEL='' CYN='' GRY='' N=''
 fi
 
-die() { printf '%sranch:%s %s\n' "$RED" "$N" "$*" >&2; exit 1; }
-warn() { printf '%sranch:%s %s\n' "$YEL" "$N" "$*" >&2; }
+# Spinners and progress bars redraw one "live line" in place, only on an
+# interactive terminal. Elsewhere (pipes, agents) waits are silent and
+# downloads print a plain line every 10%. Loops sleep FRAME and poll every
+# PER_POLL frames, i.e. twice a second either way.
+ANIM=0
+if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then ANIM=1; fi
+if [ "$ANIM" = 1 ]; then FRAME=0.1 PER_POLL=5; else FRAME=0.5 PER_POLL=1; fi
+SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+SPIN_I=0
+UI_LIVE=0     # 1 while a live line is on screen (cursor hidden)
+UI_CHILD=""   # background pid to kill if we exit early
+UI_INT_MSG="" # printed if the user interrupts
+UI_TMP=""     # scratch dir, removed on exit
+
+ui_begin() {
+  [ "$ANIM" = 1 ] && [ "$UI_LIVE" = 0 ] || return 0
+  printf '\033[?25l'
+  UI_LIVE=1
+}
+
+# ui_end: clear the live line and show the cursor again. Safe to call twice.
+ui_end() {
+  [ "$UI_LIVE" = 1 ] || return 0
+  UI_LIVE=0
+  [ -t 1 ] || return 0 # inside $(...): the terminal is not ours to touch
+  printf '\r\033[K\033[?25h'
+}
+
+# ui_spin TEXT: redraw the live line as the next spinner frame and TEXT.
+ui_spin() {
+  [ "$UI_LIVE" = 1 ] || return 0
+  SPIN_I=$(((SPIN_I + 1) % ${#SPIN[@]}))
+  printf '\r\033[K%s%s%s %s' "$CYN" "${SPIN[$SPIN_I]}" "$N" "$1"
+}
+
+ui_tmp() { [ -n "$UI_TMP" ] || UI_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ranch.XXXXXX"); }
+
+ui_cleanup() {
+  if [ -n "$UI_CHILD" ]; then kill "$UI_CHILD" 2>/dev/null || true; UI_CHILD=""; fi
+  ui_end
+  if [ -n "$UI_TMP" ]; then rm -rf "$UI_TMP"; UI_TMP=""; fi
+}
+
+ui_interrupt() {
+  ui_cleanup
+  [ -z "$UI_INT_MSG" ] || printf '%s\n' "$UI_INT_MSG" >&2
+  exit 130
+}
+
+trap ui_cleanup EXIT
+trap ui_interrupt INT TERM
+
+term_cols() {
+  local c
+  c=$({ stty size </dev/tty || true; } 2>/dev/null | awk '{ print $2 }')
+  case $c in '' | *[!0-9]* | 0) c=$(tput cols 2>/dev/null || echo 80) ;; esac
+  say "$c"
+}
+
+die() { ui_end; printf '%sranch:%s %s\n' "$RED" "$N" "$*" >&2; exit 1; }
+warn() { ui_end; printf '%sranch:%s %s\n' "$YEL" "$N" "$*" >&2; }
 say() { printf '%s\n' "$*"; }
+say_ok() { printf '%s✓%s %s\n' "$GRN" "$N" "$*"; }
+
+plural() { if [ "$1" = 1 ]; then say "1 $2"; else say "$1 ${2}s"; fi; }
+
+# bar WIDTH DONE TOTAL COLOR: set BAR to a WIDTH-cell progress bar drawn in
+# half cells. A variable, not output, so animation loops don't fork per frame.
+bar() {
+  local w=$1 done=$2 total=$3 c=$4 h i
+  [ "$total" -gt 0 ] || total=1
+  h=$((done * w * 2 / total))
+  [ "$h" -ge 0 ] || h=0
+  [ "$h" -le $((w * 2)) ] || h=$((w * 2))
+  BAR=""
+  if [ -n "$N" ]; then
+    BAR=$c
+    for ((i = 0; i < h / 2; i++)); do BAR+="━"; done
+    if [ $((h % 2)) = 1 ]; then BAR+="╸"; i=$((i + 1)); fi
+    BAR+=$GRY
+    for (( ; i < w; i++)); do BAR+="━"; done
+    BAR+=$N
+  else
+    for ((i = 0; i < h / 2; i++)); do BAR+="█"; done
+    if [ $((h % 2)) = 1 ]; then BAR+="▌"; i=$((i + 1)); fi
+    for (( ; i < w; i++)); do BAR+="░"; done
+  fi
+}
+
+# state_style STATE: set SG (glyph) and SC (colour) for a router or role state.
+state_style() {
+  case $1 in
+    loaded | running) SG="●" SC=$GRN ;;
+    loading) SG="◐" SC=$YEL ;;
+    downloading) SG="↓" SC=$YEL ;;
+    sleeping) SG="◌" SC=$D ;;
+    failed | unresponsive) SG="✗" SC=$RED ;;
+    *) SG="○" SC=$D ;;
+  esac
+}
+
+# spin_until SECS TEXT CMD...: run CMD twice a second until it succeeds, with a
+# spinner, TEXT and the seconds so far. Fails after SECS seconds.
+spin_until() {
+  local secs=$1 text=$2 t0=$SECONDS tick=0 el=0
+  shift 2
+  ui_begin
+  while :; do
+    if [ $((tick % PER_POLL)) = 0 ]; then
+      if "$@"; then ui_end; return 0; fi
+      el=$((SECONDS - t0))
+      [ "$el" -lt "$secs" ] || { ui_end; return 1; }
+    fi
+    ui_spin "$text ${D}${el}s$N"
+    sleep "$FRAME"
+    tick=$((tick + 1))
+  done
+}
+
+# show_diff: colour the unified diff on stdin.
+show_diff() {
+  awk -v r="$RED" -v g="$GRN" -v c="$CYN" -v b="$B" -v n="$N" '
+    /^(\+\+\+|---) / { print b $0 n; next }
+    /^@@/ { print c $0 n; next }
+    /^\+/ { print g $0 n; next }
+    /^-/ { print r $0 n; next }
+    { print }'
+}
 
 ASSUME_YES=0
 DRY_RUN=0
@@ -72,13 +200,25 @@ confirm() {
   case $reply in y | Y | yes | YES) return 0 ;; *) return 1 ;; esac
 }
 
+# fmt_bytes N: 512B, 12K, 888.0M, 23.6G. Pure bash: progress lines call it often.
 fmt_bytes() {
-  awk -v b="${1:-0}" 'BEGIN {
-    if (b + 0 <= 0) { print "-"; exit }
-    split("B K M G T", u, " "); i = 1
-    while (b >= 1024 && i < 5) { b /= 1024; i++ }
-    if (i <= 2) printf "%d%s\n", b, u[i]; else printf "%.1f%s\n", b, u[i]
-  }'
+  local b=${1:-0} u=0 unit=1 x
+  case $b in '' | *[!0-9]*) b=0 ;; esac
+  if [ "$b" -le 0 ]; then say "-"; return; fi
+  while [ "$u" -lt 4 ] && [ "$b" -ge $((unit * 1024)) ]; do unit=$((unit * 1024)); u=$((u + 1)); done
+  set -- B K M G T
+  shift "$u"
+  if [ "$u" -le 1 ]; then say "$((b / unit))$1"; return; fi
+  x=$(((b * 10 + unit / 2) / unit))
+  say "$((x / 10)).$((x % 10))$1"
+}
+
+# fmt_secs N: 45s, 3m41s, 1h05m. Finer than fmt_dur, for waits and ETAs.
+fmt_secs() {
+  local s=${1:-0}
+  if [ "$s" -lt 60 ]; then say "${s}s"
+  elif [ "$s" -lt 3600 ]; then printf '%dm%02ds\n' $((s / 60)) $((s % 60))
+  else printf '%dh%02dm\n' $((s / 3600)) $((s % 3600 / 60)); fi
 }
 
 fmt_dur() {
@@ -317,13 +457,24 @@ launchd_loaded() { launchctl print "$GUI/$LABEL" >/dev/null 2>&1; }
 # collect_status: one JSON document with the router, every role (plus any
 # non-role model that is loaded), and every listener in the reserved block.
 collect_status() {
-  local mj rpid rstate=stopped managed=none rup="" rows roles_out="" listeners=""
+  local mj rpid rstate=stopped managed=none rup="" rows roles_out="" listeners="" gpu
   local name kind st port mem pid up model lport lpid note
   rpid=$(listen_pid "$PORT")
   if router_alive; then rstate=running; elif [ -n "$rpid" ]; then rstate=unresponsive; fi
   mj=$(models_json)
   if launchd_loaded; then managed=launchd; elif [ -n "$rpid" ]; then managed=manual; fi
   [ -z "$rpid" ] || rup=$(proc_uptime "$rpid")
+
+  # Metal budget (each measured model reports the device total) and the part
+  # of it the loaded models use. Host memory is not counted here.
+  gpu=$(jq -c '
+    def dev: (.memory.effective.devices // []) | map(select(.kind == "device"));
+    ([.data[] | dev[] | .total // 0] | max // 0) as $t
+    | if $t > 0 then
+        {total_bytes: $t,
+         models_bytes: ([.data[] | select(.status.value == "loaded" and (.status.failed | not))
+                         | dev[] | (.model // 0) + (.context // 0) + (.compute // 0)] | add // 0)}
+      else null end' <<<"$mj")
 
   rows=$(jq -r --argjson roles "$(roles | jq -R . | jq -sc .)" '
     def port: (.status.args // []) as $a | ($a | index("--port")) as $i
@@ -368,11 +519,11 @@ collect_status() {
   jq -n --arg st "$rstate" --arg pid "$rpid" --arg host "$HOST" --argjson port "$PORT" \
     --arg up "$rup" --arg managed "$managed" --arg label "$LABEL" \
     --argjson roles "$(printf '%s' "$roles_out" | jq -sc .)" \
-    --argjson listeners "$(printf '%s' "$listeners" | jq -sc .)" '
+    --argjson listeners "$(printf '%s' "$listeners" | jq -sc .)" --argjson gpu "$gpu" '
     def num: if . == "" then null else tonumber end;
     {router: {status: $st, pid: ($pid | num), host: $host, port: $port, url: "http://\($host):\($port)",
               uptime_s: ($up | num), managed: $managed, launchd_label: $label},
-     roles: $roles, listeners: $listeners}'
+     gpu: $gpu, roles: $roles, listeners: $listeners}'
 }
 
 cmd_ps() {
@@ -381,20 +532,29 @@ cmd_ps() {
   s=$(collect_status)
   if [ "$json" = 1 ]; then printf '%s\n' "$s"; return; fi
 
-  local rst rpid rurl rup managed color
+  local rst rpid rurl rup managed color gt gu pct used
   IFS=$'\t' read -r rst rpid rurl rup managed <<<"$(jq -r '.router | [.status, (.pid // "-"), .url, (.uptime_s // "-"), .managed] | @tsv' <<<"$s")"
-  case $rst in running) color=$GRN ;; stopped) color=$D ;; *) color=$RED ;; esac
+  state_style "$rst"
   [ "$managed" != launchd ] || managed="launchd ($LABEL)"
-  printf '%srouter%s  %s%-8s%s  pid %-7s %s  up %-7s  %s\n' "$B" "$N" "$color" "$rst" "$N" "$rpid" "$rurl" \
+  printf '%srouter%s  %s%s %-8s%s  pid %-7s %s  up %-7s  %s\n' "$B" "$N" "$SC" "$SG" "$rst" "$N" "$rpid" "$rurl" \
     "$(fmt_dur "$rup")" "$managed"
+  read -r gt gu <<<"$(jq -r '[.gpu.total_bytes // 0, .gpu.models_bytes // 0] | @tsv' <<<"$s")"
+  if [ "$gt" -gt 0 ]; then
+    pct=$((gu * 100 / gt))
+    if [ "$pct" -ge 90 ]; then color=$RED; elif [ "$pct" -ge 75 ]; then color=$YEL; else color=$GRN; fi
+    bar 32 "$gu" "$gt" "$color"
+    used=$(fmt_bytes "$gu")
+    [ "$gu" -gt 0 ] || used=0B
+    printf '%smetal%s   %s  %s of %s used by models (%d%%)\n' "$B" "$N" "$BAR" "$used" "$(fmt_bytes "$gt")" "$pct"
+  fi
   say ""
-  printf '%s%-10s %-10s %-7s %-7s %-7s %-7s %s%s\n' "$B" ROLE STATUS PID PORT MEM UP MODEL "$N"
+  printf '%s%-10s %-12s %-7s %-7s %-7s %-7s %s%s\n' "$B" ROLE STATUS PID PORT MEM UP MODEL "$N"
   local name kind st pid port mem up model
   while IFS=$'\t' read -r name kind st pid port mem up model; do
     [ -n "$name" ] || continue
-    case $st in loaded) color=$GRN ;; loading | downloading) color=$YEL ;; failed) color=$RED ;; *) color=$D ;; esac
+    state_style "$st"
     [ "$kind" = role ] || name="$name*"
-    printf '%-10s %s%-10s%s %-7s %-7s %-7s %-7s %s\n' "$name" "$color" "$st" "$N" "$pid" "$port" \
+    printf '%-10s %s%s %-10s%s %-7s %-7s %-7s %-7s %s\n' "$name" "$SC" "$SG" "$st" "$N" "$pid" "$port" \
       "$(fmt_bytes "$mem")" "$(fmt_dur "$up")" "$model"
   done <<<"$(jq -r '.roles[] | [.role, .kind, .status, (.pid // "-"), (.port // "-"), (.memory_bytes // 0), (.uptime_s // "-"), (if .model == "" then "-" else .model end)] | @tsv' <<<"$s")"
   jq -e '.roles | any(.kind == "other")' <<<"$s" >/dev/null && say "${D}* loaded, but not a role in models.ini${N}"
@@ -524,6 +684,125 @@ cmd_ls() {
   printf '\n%sconfig: %s%s\n' "$D" "$MODELS_INI" "$N"
 }
 
+# -------------------------------------------------------------- downloads ----
+# llama.cpp (`llama download`, or the router on a first request) fetches all
+# of a model's files at once, each into <cache>/models--org--repo/blobs/
+# <sha256>.downloadInProgress, renamed to blobs/<sha256> when complete.
+# Progress is the size of the blobs written since dl_begin. Totals come from
+# the HF tree API (the call llama itself makes), whose lfs.oid is the blob name.
+
+DL_MARK="" # set by dl_begin
+
+# hf_sizes REPO: "<sha256>\t<bytes>\t<path>" for each LFS file in REPO.
+hf_sizes() {
+  local ep=${MODEL_ENDPOINT:-${HF_ENDPOINT:-https://huggingface.co}}
+  # The token goes in through curl's config on stdin, so ps never shows it.
+  { [ -z "${HF_TOKEN:-}" ] || printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN"; } |
+    curl -sf -m 15 -K - "${ep%/}/api/models/$1/tree/main?recursive=true" |
+    jq -r '.[] | select(.lfs.oid != null) | [.lfs.oid, .size, .path] | @tsv'
+}
+
+# dl_begin SPEC: start watching the cache for a download of SPEC (repo[:quant]).
+dl_begin() {
+  ui_tmp
+  DL_REPO=${1%%:*}
+  DL_DIR="$HF_HUB_DIR/models--$(printf '%s' "$DL_REPO" | sed 's#/#--#g')/blobs"
+  DL_MARK="$UI_TMP/dl-start" DL_MAP="" DL_LINE=""
+  touch "$DL_MARK"
+  DL_T0=$SECONDS DL_DONE=0 DL_TOTAL=0 DL_FILES=0 DL_ACTIVE=0 DL_SPEED=0 DL_STEP=-1 DL_SAID=$SECONDS
+  DL_B0=0 DL_PREV=0 DL_NF=0 DL_SB=0 DL_ST=$SECONDS
+}
+
+# dl_poll: refresh DL_DONE and DL_TOTAL (bytes; TOTAL is 0 while unknown),
+# DL_FILES (files written so far), DL_ACTIVE (still downloading) and DL_SPEED
+# (bytes/s). Sizes are fetched from HF only once a download is seen.
+dl_poll() {
+  local list out dt v
+  list=$(find "$DL_DIR" -maxdepth 1 -type f -newer "$DL_MARK" -exec stat -f '%z %N' {} + 2>/dev/null || true)
+  if [ -z "$DL_MAP" ] && [[ $list == *.downloadInProgress* ]]; then
+    DL_MAP="$UI_TMP/dl-sizes"
+    hf_sizes "$DL_REPO" >"$DL_MAP" 2>/dev/null || : >"$DL_MAP"
+  fi
+  out=$(printf '%s\n' "$list" | awk -v map="${DL_MAP:-/dev/null}" '
+    BEGIN { while ((getline l < map) > 0) { split(l, f, "\t"); size[f[1]] = f[2] } }
+    NF == 0 { next }
+    {
+      p = $0; sub(/^[0-9]+ /, "", p); n = split(p, a, "/"); blob = a[n]
+      got += $1; files++
+      if (sub(/\.downloadInProgress$/, "", blob)) { active++; if (blob in size) want += size[blob]; else unknown = 1 }
+      else want += $1
+    }
+    END { printf "%.0f %.0f %d %d\n", got, unknown ? 0 : want, files, active }')
+  read -r DL_DONE DL_TOTAL DL_FILES DL_ACTIVE <<<"$out"
+  # A file that just appeared may be a resumed partial: its bytes are not speed.
+  if [ "$DL_FILES" -gt "${DL_NF:-0}" ]; then
+    DL_B0=$((DL_B0 + DL_DONE - DL_PREV)) DL_SB=$((DL_SB + DL_DONE - DL_PREV))
+  fi
+  DL_NF=$DL_FILES DL_PREV=$DL_DONE
+  dt=$((SECONDS - DL_ST))
+  if [ "$dt" -ge 2 ]; then
+    v=$(((DL_DONE - DL_SB) / dt))
+    if [ "$DL_SPEED" -le 0 ]; then DL_SPEED=$v; else DL_SPEED=$(((DL_SPEED + v) / 2)); fi
+    DL_SB=$DL_DONE DL_ST=$SECONDS
+  fi
+}
+
+dl_update() { dl_poll; dl_show "$1"; }
+
+# dl_show LABEL: rebuild DL_LINE from the last poll (terminal), or print a
+# plain line each 10% (elsewhere; once a minute while the total is unknown).
+dl_show() {
+  local label=$1 cols right w pct=0 eta="" got
+  [ "$DL_TOTAL" -le 0 ] || { pct=$((DL_DONE * 100 / DL_TOTAL)); [ "$pct" -le 100 ] || pct=100; }
+  [ "$DL_SPEED" -le 0 ] || [ "$DL_TOTAL" -le 0 ] || eta=$(fmt_secs $(((DL_TOTAL - DL_DONE) / DL_SPEED)))
+
+  if [ "$ANIM" = 0 ]; then
+    if [ "$DL_TOTAL" -gt 0 ] && [ $((pct / 10)) -gt "$DL_STEP" ]; then
+      DL_STEP=$((pct / 10))
+      right="$label: $pct% of $(fmt_bytes "$DL_TOTAL")"
+      [ "$DL_SPEED" -le 0 ] || right+=" ($(fmt_bytes "$DL_SPEED")/s, eta $eta)"
+      say "$right"
+    elif [ "$DL_TOTAL" -le 0 ] && [ "$DL_FILES" -gt 0 ] && [ $((SECONDS - DL_SAID)) -ge 60 ]; then
+      DL_SAID=$SECONDS
+      say "$label: $(fmt_bytes "$DL_DONE") so far"
+    fi
+    return 0
+  fi
+
+  if [ "$DL_FILES" = 0 ]; then DL_LINE="$B$label$N ${D}starting download$N"; return 0; fi
+  got=$(fmt_bytes "$DL_DONE")
+  [ "$DL_DONE" -gt 0 ] || got=0B
+  if [ "$DL_TOTAL" -gt 0 ]; then
+    right=$(printf ' %3d%%  %s/%s' "$pct" "$got" "$(fmt_bytes "$DL_TOTAL")")
+  else
+    right="  $got"
+  fi
+  [ "$DL_SPEED" -le 0 ] || right+="  $(fmt_bytes "$DL_SPEED")/s"
+  [ -z "$eta" ] || right+="  eta $eta"
+  # Everything right of the bar is ASCII, so ${#} is its width on screen.
+  cols=$(term_cols)
+  w=$((cols - 3 - ${#label} - ${#right} - 1))
+  [ "$w" -le 36 ] || w=36
+  if [ "$DL_TOTAL" -gt 0 ] && [ "$w" -ge 10 ]; then
+    bar "$w" "$DL_DONE" "$DL_TOTAL" "$CYN"
+    DL_LINE="$B$label$N $BAR$right"
+  else
+    w=$((cols - 3 - ${#label}))
+    [ "$w" -gt 0 ] || w=1
+    DL_LINE="$B$label$N${right:0:$w}"
+  fi
+}
+
+# dl_summary: "24.5G (2 files) in 3m41s, 110.2M/s" for the finished download.
+dl_summary() {
+  local el=$((SECONDS - DL_T0)) s
+  s="$(fmt_bytes "$DL_DONE")"
+  [ "$DL_FILES" -le 1 ] || s+=" ($(plural "$DL_FILES" file))"
+  s+=" in $(fmt_secs "$el")"
+  [ "$el" -le 0 ] || [ $((DL_DONE - DL_B0)) -le 0 ] || s+=", $(fmt_bytes $(((DL_DONE - DL_B0) / el)))/s"
+  say "$s"
+}
+
 # ---------------------------------------------------------- router control ----
 
 start_router() {
@@ -540,13 +819,8 @@ start_router() {
   fi
 }
 
-wait_router() {
-  for _ in $(seq 1 "${1:-30}"); do
-    router_alive && return 0
-    sleep 1
-  done
-  return 1
-}
+# wait_router SECS [TEXT]: wait for the router to answer, with a spinner.
+wait_router() { spin_until "${1:-30}" "${2:-waiting for the router}" router_alive; }
 
 ensure_router() {
   router_alive && return 0
@@ -556,58 +830,83 @@ ensure_router() {
     die "port $PORT is held by $(proc_name "$holder") (pid $holder); free it or change port in $RANCH_CONF"
   fi
   [ -n "$holder" ] || start_router
-  wait_router 30 || die "router did not come up on $BASE_URL; see: ranch logs"
-  say "router: up on $BASE_URL"
+  wait_router 30 "starting router" || die "router did not come up on $BASE_URL; see: ranch logs"
+  say_ok "router up on $BASE_URL"
 }
+
+pids_gone() { local p; for p in "$@"; do ! kill -0 "$p" 2>/dev/null || return 1; done; }
 
 # stop_router: stop the router and wait until it and its model children have
 # exited (it closes its port first, then unloads the children).
 stop_router() {
-  local pid kids p alive
+  local pid kids p alive=""
   pid=$(listen_pid "$PORT")
   kids=""
   [ -z "$pid" ] || kids=$(pgrep -P "$pid" 2>/dev/null | xargs || true)
   if launchd_loaded; then launchctl bootout "$GUI/$LABEL" 2>/dev/null || true; fi
   if [ -n "$pid" ] && is_llama_server "$pid"; then kill -TERM "$pid" 2>/dev/null || true; fi
-  for _ in $(seq 1 30); do
-    alive=""
-    for p in $pid $kids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
-    [ -n "$alive" ] || return 0
-    sleep 1
-  done
+  # shellcheck disable=SC2086 # pid lists, split on purpose
+  spin_until 30 "stopping router" pids_gone $pid $kids && return 0
+  for p in $pid $kids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
   die "still running after 30s: pid$alive"
 }
 
-# wait_state ROLE WANT: poll until ROLE reaches WANT (loaded | unloaded).
+# wait_state ROLE WANT: poll until ROLE reaches WANT (loaded | unloaded), with
+# a spinner, or a progress bar while the model downloads. The router reports
+# a first-request download as "loading" (its child fetches the files), so the
+# cache is what tells us. The load timeout counts from the end of a download.
 wait_state() {
-  local r=$1 want=$2 t0 st el
-  t0=$(date +%s)
+  local r=$1 want=$2 t0=$SECONDS st="" el=0 tick=0 dl=0 line="" doing
+  [ "$want" = loaded ] || DL_MARK=""
+  ui_begin
   while :; do
-    st=$(role_state "$r")
-    el=$(($(date +%s) - t0))
-    case $st in
-      "$want") [ -t 1 ] && printf '\r\033[K'; say "$r: $want ($(fmt_dur "$el"))"; return 0 ;;
-      failed)
-        [ -t 1 ] && printf '\r\033[K'
-        warn "$r failed to load; last log lines:"
-        tail -n 20 "$ROUTER_LOG" >&2 2>/dev/null || true
-        return 1 ;;
-    esac
-    if [ "$want" = loaded ] && [ "$st" = unloaded ] && [ "$el" -gt 5 ]; then
-      warn "$r went back to unloaded; see: ranch logs $r"
-      return 1
+    if [ $((tick % PER_POLL)) = 0 ]; then
+      st=$(role_state "$r")
+      el=$((SECONDS - t0))
+      [ "$st" != downloading ] || [ -n "$DL_MARK" ] || dl_begin "$(role_model "$r")"
+      if [ -n "$DL_MARK" ]; then
+        if [ "$dl" = 1 ] || [ "$st" = loading ] || [ "$st" = downloading ]; then dl_poll; fi
+        if [ "$st" = downloading ] || { [ "$st" = loading ] && [ "$DL_ACTIVE" -gt 0 ]; }; then
+          dl=1
+          dl_show "$r"
+          t0=$SECONDS el=0
+        elif [ "$dl" = 1 ]; then
+          dl=0
+          ui_end
+          say_ok "$r downloaded $(dl_summary)"
+          ui_begin
+        fi
+      fi
+      case $st in
+        "$want") ui_end; say_ok "$r $want in $(fmt_secs "$el")"; return 0 ;;
+        failed)
+          warn "$r failed to load; last log lines:"
+          tail -n 20 "$ROUTER_LOG" >&2 2>/dev/null || true
+          return 1 ;;
+      esac
+      if [ "$want" = loaded ] && [ "$st" = unloaded ] && [ "$el" -gt 5 ]; then
+        warn "$r went back to unloaded; see: ranch logs $r"
+        return 1
+      fi
+      [ "$el" -lt "$LOAD_TIMEOUT" ] || { warn "$r: still $st after $(fmt_secs "$el")"; return 1; }
+      case $want:$st in unloaded:*) doing=unloading ;; *:sleeping) doing="waking up" ;; *) doing=loading ;; esac
+      line="$B$r$N $doing ${D}$(fmt_secs "$el")$N"
     fi
-    [ "$el" -lt "$LOAD_TIMEOUT" ] || { warn "$r: still $st after ${el}s"; return 1; }
-    [ -t 1 ] && printf '\r\033[K%s: %s %s' "$r" "$st" "$(fmt_dur "$el")"
-    sleep 1
+    if [ "$dl" = 1 ]; then ui_spin "$DL_LINE"; else ui_spin "$line"; fi
+    sleep "$FRAME"
+    tick=$((tick + 1))
   done
 }
 
 load_role() {
-  local r=$1 st resp
+  local r=$1 st resp m
   st=$(role_state "$r")
+  # Mark the cache before asking, in case the router has to download first.
+  DL_MARK=""
+  m=$(role_model "$r")
+  case $m in '' | /* | ./* | ~/*) ;; *) [ "$st" = loaded ] || dl_begin "$m" ;; esac
   case $st in
-    loaded) say "$r: already loaded"; return 0 ;;
+    loaded) say_ok "$r already loaded"; return 0 ;;
     loading) ;;
     sleeping)
       # A sleeping instance wakes on its next task; a one-token request is one.
@@ -649,7 +948,7 @@ cmd_down() {
     return 0
   fi
   stop_router
-  say "router: stopped, all models unloaded"
+  say_ok "router stopped, all models unloaded"
   say "${D}clients on $BASE_URL get no answer until \`ranch up\` (or your next login)${N}"
 }
 
@@ -660,8 +959,8 @@ cmd_restart() {
     [ -z "$(listen_pid "$PORT")" ] || stop_router
     start_router
   fi
-  wait_router 30 || die "router did not come back; see: ranch logs"
-  say "router: restarted on $BASE_URL"
+  wait_router 30 "restarting router" || die "router did not come back; see: ranch logs"
+  say_ok "router restarted on $BASE_URL"
 }
 
 cmd_logs() {
@@ -690,17 +989,42 @@ cmd_logs() {
 cmd_pull() {
   [ $# -eq 1 ] || die "usage: ranch pull <role>"
   is_role "$1" || die "no role named '$1' (roles: $(roles | xargs))"
-  local m
-  m=$(role_model "$1")
+  local r=$1 m log rc=0 tick=0
+  m=$(role_model "$r")
   case $m in
-    '') die "role $1 has no hf-repo or model in $MODELS_INI" ;;
-    /* | ./* | ~/*) say "$1 uses a local file ($m); nothing to pull"; return 0 ;;
+    '') die "role $r has no hf-repo or model in $MODELS_INI" ;;
+    /* | ./* | ~/*) say "$r uses a local file ($m); nothing to pull"; return 0 ;;
   esac
   command -v llama >/dev/null || die "the 'llama' CLI is not on PATH (brew install llama.cpp)"
-  say "pulling $m for role $1"
-  llama download -hf "$m"
+  say "pulling $B$m$N for role $B$r$N"
+  dl_begin "$m"
+  log="$UI_TMP/pull.log"
+  # With output to a file llama draws no bar of its own; ours follows the cache.
+  llama download -hf "$m" >"$log" 2>&1 &
+  UI_CHILD=$!
+  UI_INT_MSG="ranch: pull interrupted; partial files are kept, and \`ranch pull $r\` resumes"
+  ui_begin
+  while kill -0 "$UI_CHILD" 2>/dev/null; do
+    [ $((tick % PER_POLL)) != 0 ] || dl_update "$r"
+    ui_spin "$DL_LINE"
+    sleep "$FRAME"
+    tick=$((tick + 1))
+  done
+  wait "$UI_CHILD" || rc=$?
+  UI_CHILD="" UI_INT_MSG=""
+  dl_poll
+  ui_end
+  if [ "$rc" != 0 ]; then
+    warn "llama download -hf $m failed (exit $rc):"
+    tail -n 20 "$log" >&2
+    return 1
+  fi
   ! router_alive || api_get '/models?reload=1' >/dev/null || true
-  say "$1: downloaded ($(fmt_bytes "$(role_files "$1" | sum_sizes)"))"
+  if [ "$DL_DONE" -gt 0 ]; then
+    say_ok "$r downloaded $(dl_summary)"
+  else
+    say_ok "$r already downloaded ($(fmt_bytes "$(role_files "$r" | sum_sizes)"))"
+  fi
 }
 
 cmd_alias() {
@@ -720,7 +1044,7 @@ cmd_alias() {
   old=$(cat "$MODELS_INI")
   new=$(ini_edit "$role" "$drop" <"$MODELS_INI" | ini_edit "$role" "$key" "$spec")
   if [ "$old" = "$new" ]; then say "$role already points at $spec"; return 0; fi
-  diff -u --label "models.ini (before)" --label "models.ini (after)" <(printf '%s\n' "$old") <(printf '%s\n' "$new") || true
+  diff -u --label "models.ini (before)" --label "models.ini (after)" <(printf '%s\n' "$old") <(printf '%s\n' "$new") | show_diff || true
   ini_write "$new"
   say "$role -> $spec"
   if router_alive; then
@@ -790,7 +1114,7 @@ cmd_sync() {
     if [ "$cur" = "$new" ]; then say "$h: up to date ($path)"; continue; fi
     say "$h: $path"
     diff -u --label "$path (current, as jq prints it)" --label "$path (after sync)" \
-      <(printf '%s\n' "$cur") <(printf '%s\n' "$new") || true
+      <(printf '%s\n' "$cur") <(printf '%s\n' "$new") | show_diff || true
     [ "$DRY_RUN" = 0 ] || { say "(dry run: not written)"; continue; }
     confirm "write $path?" || { say "$h: skipped"; continue; }
     mkdir -p "$(dirname "$path")"
@@ -852,7 +1176,7 @@ link_file() {
   local src=$1 dest=$2 bak
   if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then say "ok      $dest -> $src"; return 0; fi
   if [ -e "$dest" ] || [ -L "$dest" ]; then
-    if [ -f "$dest" ] && ! [ -L "$dest" ]; then diff -u "$dest" "$src" || true; fi
+    if [ -f "$dest" ] && ! [ -L "$dest" ]; then diff -u "$dest" "$src" | show_diff || true; fi
     [ "$DRY_RUN" = 0 ] || { say "would replace $dest with a symlink to $src"; return 0; }
     confirm "replace $dest with a symlink to $src (old file kept as backup)?" || { say "skipped $dest"; return 0; }
     bak="$dest.ranch-bak.$(date +%Y%m%d-%H%M%S)"
@@ -890,7 +1214,7 @@ cmd_install() {
     say "ok      $LABEL loaded"
   else
     if [ -f "$PLIST" ]; then
-      diff -u --label "$PLIST (current)" --label "$PLIST (new)" "$PLIST" <(printf '%s\n' "$plist_new") || true
+      diff -u --label "$PLIST (current)" --label "$PLIST (new)" "$PLIST" <(printf '%s\n' "$plist_new") | show_diff || true
     else
       printf '%s\n' "$plist_new"
     fi
@@ -906,7 +1230,7 @@ cmd_install() {
       printf '%s\n' "$plist_new" >"$PLIST"
       if launchd_loaded; then launchctl bootout "$GUI/$LABEL" 2>/dev/null || true; sleep 1; fi
       launchctl bootstrap "$GUI" "$PLIST"
-      if wait_router 30; then say "router: up on $BASE_URL"; else warn "router not answering yet; see: ranch logs"; fi
+      if wait_router 30 "starting router"; then say_ok "router up on $BASE_URL"; else warn "router not answering yet; see: ranch logs"; fi
     else
       say "skipped launchd agent"
     fi
@@ -956,10 +1280,10 @@ cmd_serve() {
 
 # ----------------------------------------------------------------- doctor ----
 
-DOC_FAIL=0
+DOC_FAIL=0 DOC_BAD=0 DOC_MEH=0
 ok() { printf '  %s✓%s %s\n' "$GRN" "$N" "$*"; }
-bad() { printf '  %s✗%s %s\n' "$RED" "$N" "$*"; DOC_FAIL=1; }
-meh() { printf '  %s!%s %s\n' "$YEL" "$N" "$*"; }
+bad() { printf '  %s✗%s %s\n' "$RED" "$N" "$*"; DOC_FAIL=1; DOC_BAD=$((DOC_BAD + 1)); }
+meh() { printf '  %s!%s %s\n' "$YEL" "$N" "$*"; DOC_MEH=$((DOC_MEH + 1)); }
 
 # Keys llama-server accepts in a preset: every flag spelling and env name from
 # --help, plus the preset-only options.
@@ -1045,8 +1369,6 @@ cmd_doctor() {
       else bad "llama-server pid $p listens on port $lp, outside the block and not a router child"; fi
     done
   done
-  holder=$(listen_pid 8080)
-  if [ -n "$holder" ]; then meh "something listens on 8080: $(proc_name "$holder") (pid $holder)"; else ok "nothing on 8080"; fi
 
   say "${B}harnesses${N}"
   rj=$(roles_json)
@@ -1066,6 +1388,15 @@ cmd_doctor() {
       meh "$f also sets model/provider keys, which may override opencode.json"
     fi
   fi
+
+  say ""
+  if [ "$DOC_BAD" -gt 0 ]; then
+    printf '%s✗ %s%s, %s\n' "$RED" "$(plural "$DOC_BAD" problem)" "$N" "$(plural "$DOC_MEH" warning)"
+  elif [ "$DOC_MEH" -gt 0 ]; then
+    printf '%s! no problems%s, %s\n' "$YEL" "$N" "$(plural "$DOC_MEH" warning)"
+  else
+    say_ok "all checks passed"
+  fi
   return "$DOC_FAIL"
 }
 
@@ -1075,42 +1406,42 @@ cmd_help() {
   local cdir ldir
   cdir=$(tildify "$CONFIG_DIR") ldir=$(tildify "$LOG_DIR")
   cat <<EOF
-ranch $RANCH_VERSION: local llama.cpp models behind one port
+${B}ranch $RANCH_VERSION${N}: local llama.cpp models behind one port
 
 An always-on llama-server router (launchd) listens on $BASE_URL.
 Clients use the OpenAI API at $BASE_URL/v1 with "model" set to a ROLE
 name (e.g. "coder"). A model loads on its first request and sleeps when idle.
 
-usage: ranch <command> [args]
+${B}usage:${N} ranch <command> [args]
 
-  ps [--json]           router, roles (status, pid, port, memory, uptime) and
+  ${B}ps${N} [--json]           router, roles (status, pid, port, memory, uptime) and
                         everything listening on ports $BLOCK_LO-$BLOCK_HI
-  ls [--json]           roles, their models, what's downloaded; unused GGUFs
-  up [role|suite]       start the router if needed and preload; default suite
+  ${B}ls${N} [--json]           roles, their models, what's downloaded; unused GGUFs
+  ${B}up${N} [role|suite]       start the router if needed and preload; default suite
                         is "default". Safe to repeat
-  down [role]           unload one role; with no role, stop the router and free
+  ${B}down${N} [role]           unload one role; with no role, stop the router and free
                         all memory (stays down until \`ranch up\` or next login)
-  restart               restart the router (after editing models.ini or
+  ${B}restart${N}               restart the router (after editing models.ini or
                         ranch.conf, or after \`brew upgrade llama.cpp\`)
-  logs [-f] [role]      router log, or only one role's lines
-  pull <role>           download a role's model without loading it
-  alias <role> <user/repo[:quant] | /path/model.gguf>
+  ${B}logs${N} [-f] [role]      router log, or only one role's lines
+  ${B}pull${N} <role>           download a role's model without loading it
+  ${B}alias${N} <role> <user/repo[:quant] | /path/model.gguf>
                         point a role (new or existing) at a different model
-  open                  open the llama-server web UI
-  sync [--dry-run]      write harness configs (opencode) from models.ini
-  doctor                check binaries, config, port, launchd, harness configs
-  install [--dry-run]   symlink config into $cdir, install the launchd
+  ${B}open${N}                  open the llama-server web UI
+  ${B}sync${N} [--dry-run]      write harness configs (opencode) from models.ini
+  ${B}doctor${N}                check binaries, config, port, launchd, harness configs
+  ${B}install${N} [--dry-run]   symlink config into $cdir, install the launchd
                         agent, sync harnesses (asks before each change; --yes)
-  uninstall             remove the launchd agent, symlinks and command
-  help                  this text
+  ${B}uninstall${N}             remove the launchd agent, symlinks and command
+  ${B}help${N}                  this text
 
-config:
+${B}config:${N}
   $cdir/models.ini   llama-server --models-preset file: one [section]
                       per role; keys are llama-server flags without "--"
   $cdir/ranch.conf   port, suites, router limits, harness wiring
   logs: $ldir/router.log
 
-roles: $(roles 2>/dev/null | xargs)
+${B}roles:${N} $(roles 2>/dev/null | xargs)
 EOF
 }
 
