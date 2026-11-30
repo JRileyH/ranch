@@ -20,6 +20,12 @@ agent, and reports status.
   router refuse to start (`option 'x' not recognized in preset`). Anything
   ranch-specific goes in `ranch.conf`. `ranch doctor` checks keys against
   `llama-server --help`.
+- **Per-machine config is a whole models.ini.** llama-server reads one preset
+  file, so a machine that differs gets `config/hosts/<name>/models.ini` (a full
+  copy) rather than overrides. Only `recommend --apply` creates one, and only
+  when the machine reads the shared `config/models.ini`; otherwise it edits
+  the file in use. Candidates are identified by position in `catalog.conf`
+  (two can share a model at different ctx-size).
 - **Roles are the public interface.** `models.ini` sections are role names,
   and harnesses only ever see role names. Don't put model names into harness
   configs: `ranch alias` must keep working without a `ranch sync`.
@@ -80,12 +86,18 @@ agent, and reports status.
 - Try config edits against a scratch copy:
   `RANCH_CONFIG_DIR=/tmp/x bin/ranch ...` uses `/tmp/x/models.ini` and
   `/tmp/x/ranch.conf`.
+- Pretend to be another machine: `RANCH_GPU_MIB=27648 RANCH_HOSTNAME=macbook
+  bin/ranch recommend`. `recommend --apply` writes under the repo the script
+  runs from, so test it from a copy of the repo (`rsync -a --exclude .git`)
+  with `RANCH_CONFIG_DIR` symlinked into that copy.
 
 ## Layout
 ```
 bin/ranch           the CLI
 config/models.ini   llama-server presets, one section per role (symlinked into ~/.config/llama)
 config/ranch.conf   port, suites, router limits, harness wiring (symlinked too)
+config/catalog.conf candidate models per role with GPU memory needs (symlinked too)
+config/hosts/<name>/models.ini   a machine's own models.ini, if it needs other models
 install.sh          runs `ranch install`
 test/smoke.sh       doctor + one request
 docs/kickoff.md     original design brief and the decisions behind it

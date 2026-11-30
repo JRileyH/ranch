@@ -18,6 +18,7 @@ ranch ps                # what's running, on which port, using how much memory
 ranch up                # optional: preload the default suite (or `ranch up coder`)
 ranch down coder        # unload one role; `ranch down` stops the router entirely
 ranch alias coder unsloth/Some-Other-GGUF:Q6_K   # new model behind the same role
+ranch recommend         # which catalog model fits this Mac's GPU memory (--apply to use it)
 ranch prune             # free disk: delete the GGUFs no role uses (`ranch ls` lists them)
 ranch rm coder          # delete a role's model files; its next request downloads them again
 ranch help              # everything else
@@ -28,6 +29,8 @@ ranch help              # everything else
 | What | Where |
 |---|---|
 | Per-role llama-server settings, in llama-server's own preset format | `config/models.ini` → `~/.config/llama/models.ini` |
+| Per-machine settings, for a Mac that needs other models | `config/hosts/<name>/models.ini` → `~/.config/llama/models.ini` |
+| Candidate models per role, best first, with their GPU memory needs | `config/catalog.conf` → `~/.config/llama/catalog.conf` |
 | ranch-only settings (port, suites, router limits, harness wiring) | `config/ranch.conf` → `~/.config/llama/ranch.conf` |
 | Router service | `~/Library/LaunchAgents/local.ranch.router.plist` runs `ranch serve` |
 | Logs | `~/.local/state/llama/router.log` (child output is tagged with its port) |
@@ -38,6 +41,21 @@ The config files are **symlinked** rather than copied, so edits (by hand or by
 `$XDG_STATE_HOME` are respected. Nothing lives under `~/.claude` or anywhere
 else that belongs to one agent. `models.ini` works without ranch too:
 `llama-server --models-preset ~/.config/llama/models.ini`.
+
+### Machines with different hardware
+
+`config/catalog.conf` lists candidate models for each role, best first, with
+the GPU memory each needs at its context size. `ranch recommend` asks
+llama.cpp how much GPU memory this Mac has (`llama-server --list-devices`),
+subtracts `memory-margin`, and recommends the first candidate that fits.
+`ranch install` offers the recommendation, and `ranch doctor` warns when a
+role's model is too big for the machine.
+
+Machines share `config/models.ini` until one needs something else. Then
+`ranch recommend --apply` writes `config/hosts/<name>/models.ini` (`<name>` is
+the Mac's LocalHostName; `RANCH_HOSTNAME` overrides it) and points
+`~/.config/llama/models.ini` at it. It's version-controlled like the shared
+copy, and `git pull` on another Mac never changes what that Mac runs.
 
 ### Ports
 
