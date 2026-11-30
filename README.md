@@ -18,6 +18,8 @@ ranch ps                # what's running, on which port, using how much memory
 ranch up                # optional: preload the default suite (or `ranch up coder`)
 ranch down coder        # unload one role; `ranch down` stops the router entirely
 ranch alias coder unsloth/Some-Other-GGUF:Q6_K   # new model behind the same role
+ranch prune             # free disk: delete the GGUFs no role uses (`ranch ls` lists them)
+ranch rm coder          # delete a role's model files; its next request downloads them again
 ranch help              # everything else
 ```
 

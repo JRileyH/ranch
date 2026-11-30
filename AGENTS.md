@@ -30,6 +30,11 @@ agent, and reports status.
 - **Ask before outward-facing changes.** `install` and `sync` show a diff and
   ask before writing harness configs or the launchd plist. Keep it that way.
   Back up files before overwriting them.
+- **Deleting from the model cache.** `rm` and `prune` build a plan, show it and
+  ask first (`--dry-run`, `--yes`, `--json`). The HF cache is shared with other
+  tools, so they only touch GGUFs and llama.cpp's `.downloadInProgress`
+  partials, and remove a repo folder only once nothing else is left in it.
+  `ranch ls` lists as unused exactly what `prune` would delete.
 - **Every command prints something useful with no flags.** Anything an agent
   might parse gets `--json`.
 - **Animation only on a terminal.** Spinners and progress bars redraw one live

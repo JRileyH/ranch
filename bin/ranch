@@ -573,11 +573,15 @@ cmd_ps() {
 
 # --------------------------------------------------------------------- ls ----
 
+# repo_dir SPEC: cache folder of user/repo[:quant]; repo_name DIR goes back.
+repo_dir() { say "$HF_HUB_DIR/models--$(printf '%s' "${1%%:*}" | sed 's#/#--#g')"; }
+repo_name() { basename "$1" | sed -e 's#^models--##' -e 's#--#/#'; }
+
 # hf_files SPEC: GGUF files in the HF cache for repo[:quant], mmproj excluded.
 hf_files() {
-  local repo=${1%%:*} quant="" dir
+  local quant="" dir
   case $1 in *:*) quant=${1#*:} ;; esac
-  dir="$HF_HUB_DIR/models--$(printf '%s' "$repo" | sed 's#/#--#g')/snapshots"
+  dir="$(repo_dir "$1")/snapshots"
   [ -d "$dir" ] || return 0
   find -L "$dir" -type f -name '*.gguf' 2>/dev/null | awk -v q="$quant" '
     BEGIN { q = tolower(q); gsub(/\./, "\\.", q); re = "(^|[-_./])" q "([-./]|$)" }
@@ -591,8 +595,8 @@ hf_files() {
 }
 
 hf_mmproj_files() {
-  local repo=${1%%:*} dir
-  dir="$HF_HUB_DIR/models--$(printf '%s' "$repo" | sed 's#/#--#g')/snapshots"
+  local dir
+  dir="$(repo_dir "$1")/snapshots"
   [ -d "$dir" ] || return 0
   find -L "$dir" -type f -iname 'mmproj*.gguf' 2>/dev/null | awk -F/ '!seen[$NF]++'
 }
@@ -612,49 +616,43 @@ role_files() {
   m=$(role_model "$1")
   case $m in
     '') ;;
-    /* | ./* | ~/*) m=$(expand_tilde "$m"); [ -f "$m" ] && say "$m" ;;
+    /* | ./* | ~/*) m=$(expand_tilde "$m"); if [ -f "$m" ]; then say "$m"; fi ;;
     *) hf_files "$m" ;;
   esac
 }
 
 ls_json() {
-  local r m files bytes mm used_list unused="" f repo
-  used_list=$(mktemp)
-  {
+  local r m files bytes mm roles_out plan
+  roles_out=$(
     for r in $(roles); do
       m=$(role_model "$r")
       files=$(role_files "$r")
-      printf '%s\n' "$files" | sed -E 's#/snapshots/[^/]+/#/#' >>"$used_list"
       bytes=$(printf '%s\n' "$files" | sum_sizes)
       mm=0
-      case $m in /* | ./* | ~/* | '') ;; *) mm=$(hf_mmproj_files "$m" | sum_sizes) ;; esac
+      if is_hf "$m"; then mm=$(hf_mmproj_files "$m" | sum_sizes); fi
       jq -nc --arg role "$r" --arg model "$m" --argjson ctx "$(role_ctx "$r")" \
         --argjson bytes "$bytes" --argjson mm "$mm" --arg files "$files" '
         {role: $role, model: $model, ctx: $ctx, downloaded: ($bytes > 0),
          bytes: $bytes, mmproj_bytes: $mm, files: ($files | split("\n") | map(select(. != "")))}'
-    done
-  } | jq -sc . >"$used_list.roles"
+    done | jq -sc .
+  )
 
-  if [ -d "$HF_HUB_DIR" ]; then
-    while IFS= read -r f; do
-      [ -n "$f" ] || continue
-      if grep -Fxq "$(printf '%s' "$f" | sed -E 's#/snapshots/[^/]+/#/#')" "$used_list"; then continue; fi
-      repo=${f#"$HF_HUB_DIR"/models--}; repo=${repo%%/*}; repo=$(printf '%s' "$repo" | sed 's#--#/#')
-      unused+=$(jq -nc --arg repo "$repo" --arg file "$(basename "$f")" --arg path "$f" \
-        --argjson bytes "$(printf '%s\n' "$f" | sum_sizes)" '{repo: $repo, file: $file, path: $path, bytes: $bytes}')$'\n'
-    done <<<"$(find -L "$HF_HUB_DIR" -path '*/snapshots/*' -type f -name '*.gguf' ! -iname 'mmproj*' 2>/dev/null | sort)"
-  fi
-
-  jq -n --slurpfile roles "$used_list.roles" --argjson unused "$(printf '%s' "$unused" | jq -sc 'unique_by(.repo + .file)')" \
+  # "Unused" is exactly what `ranch prune` would delete.
+  plan_prune
+  plan=$(plan_json false)
+  jq -n --argjson roles "$roles_out" --argjson plan "$plan" \
     --arg cache "$HF_HUB_DIR" --arg ini "$MODELS_INI" \
     --argjson suites "$(for s in $(conf_keys suite.); do jq -nc --arg k "$s" --arg v "$(conf_get "suite.$s" "")" '{($k): ($v | split(" ") | map(select(. != "")))}'; done | jq -sc 'add // {}')" \
-    '{models_ini: $ini, hf_cache: $cache, roles: $roles[0], suites: $suites, unused: $unused}'
-  rm -f "$used_list" "$used_list.roles"
+    '{models_ini: $ini, hf_cache: $cache, roles: $roles, suites: $suites,
+      unused: $plan.files,
+      unused_partial: [$plan.cleared_repos[] | select(.partial_bytes > 0) | {repo, path, bytes: .partial_bytes}],
+      unused_bytes: $plan.bytes}'
 }
 
 cmd_ls() {
   local json=0 s a
   for a in "$@"; do case $a in --json) json=1 ;; *) die "ls: unknown option $a" ;; esac; done
+  ui_tmp # here, not in the $(...) below, so the exit trap removes it
   s=$(ls_json)
   if [ "$json" = 1 ]; then printf '%s\n' "$s"; return; fi
 
@@ -675,11 +673,13 @@ cmd_ls() {
   suites=$(jq -r '.suites | to_entries | map("\(.key) = \(.value | join(" "))") | join(", ")' <<<"$s")
   [ -z "$suites" ] || printf '\n%ssuites:%s %s\n' "$B" "$N" "$suites"
 
-  if jq -e '.unused | length > 0' <<<"$s" >/dev/null; then
-    printf '\n%sGGUFs in %s not used by any role%s\n' "$B" "$HF_HUB_DIR" "$N"
-    jq -r '.unused[] | [.repo, .file, .bytes] | @tsv' <<<"$s" | while IFS=$'\t' read -r repo file bytes; do
-      printf '  %-40s %-44s %s\n' "$repo" "$file" "$(fmt_bytes "$bytes")"
-    done
+  if jq -e '(.unused + .unused_partial) | length > 0' <<<"$s" >/dev/null; then
+    printf '\n%sGGUFs in %s not used by any role%s\n' "$B" "$(tildify "$HF_HUB_DIR")" "$N"
+    jq -r '(.unused[] | [.repo, .file, .bytes]), (.unused_partial[] | [.repo, "(partial download)", .bytes]) | @tsv' <<<"$s" |
+      while IFS=$'\t' read -r repo file bytes; do
+        printf '  %-40s %-44s %s\n' "$repo" "$file" "$(fmt_bytes "$bytes")"
+      done
+    say "${D}free $(fmt_bytes "$(jq -r .unused_bytes <<<"$s")"): ranch prune${N}"
   fi
   printf '\n%sconfig: %s%s\n' "$D" "$MODELS_INI" "$N"
 }
@@ -706,7 +706,7 @@ hf_sizes() {
 dl_begin() {
   ui_tmp
   DL_REPO=${1%%:*}
-  DL_DIR="$HF_HUB_DIR/models--$(printf '%s' "$DL_REPO" | sed 's#/#--#g')/blobs"
+  DL_DIR="$(repo_dir "$DL_REPO")/blobs"
   DL_MARK="$UI_TMP/dl-start" DL_MAP="" DL_LINE=""
   touch "$DL_MARK"
   DL_T0=$SECONDS DL_DONE=0 DL_TOTAL=0 DL_FILES=0 DL_ACTIVE=0 DL_SPEED=0 DL_STEP=-1 DL_SAID=$SECONDS
@@ -931,16 +931,22 @@ cmd_up() {
   return "$rc"
 }
 
+# unload_role ROLE: ask the router to unload ROLE and wait until it has.
+unload_role() {
+  local r=$1 resp
+  resp=$(api_post /models/unload "$(jq -nc --arg m "$r" '{model: $m}')") || die "unload request for $r failed"
+  jq -e '.success == true' <<<"$resp" >/dev/null 2>&1 || die "unload $r: $(jq -r '.error.message // .' <<<"$resp" 2>/dev/null)"
+  wait_state "$r" unloaded
+}
+
 cmd_down() {
   if [ $# -gt 0 ]; then
-    local r=$1 st resp
+    local r=$1 st
     is_role "$r" || die "no role named '$r' (roles: $(roles | xargs))"
     router_alive || { say "router not running; nothing is loaded"; return 0; }
     st=$(role_state "$r")
     case $st in unloaded | missing) say "$r: not loaded"; return 0 ;; esac
-    resp=$(api_post /models/unload "$(jq -nc --arg m "$r" '{model: $m}')") || die "unload request for $r failed"
-    jq -e '.success == true' <<<"$resp" >/dev/null 2>&1 || die "unload $r: $(jq -r '.error.message // .' <<<"$resp" 2>/dev/null)"
-    wait_state "$r" unloaded
+    unload_role "$r"
     return
   fi
   if [ -z "$(listen_pid "$PORT")" ] && ! launchd_loaded; then
@@ -1025,6 +1031,331 @@ cmd_pull() {
   else
     say_ok "$r already downloaded ($(fmt_bytes "$(role_files "$r" | sum_sizes)"))"
   fi
+}
+
+# ------------------------------------------------------------- rm / prune ----
+# Both delete from the Hugging Face cache. Other tools (transformers and the
+# like) share it, so only GGUFs and llama.cpp's own partial downloads are ever
+# touched. In models--org--repo/, snapshots/<commit>/<file> is a symlink to
+# blobs/<sha256>. A file goes by unlinking it in every snapshot, then deleting
+# its blob once nothing links to it. A repo left with no files also loses its
+# partial downloads (blobs/*.downloadInProgress), refs, locks and empty folders.
+#
+# Nothing is deleted until a plan ($PLAN) has been built, shown and confirmed.
+# It is TSV, one action per line:
+#   f  <repo dir>  <file in snapshot>  <bytes>          <a snapshot path>
+#   r  <repo dir>  -                   <partial bytes>  <repo dir>
+
+PLAN=""
+PLAN_JSON=0
+
+is_hf() { case $1 in '' | /* | ./* | ~/*) return 1 ;; *) return 0 ;; esac; }
+
+# snap_rels DIR: every file in DIR's snapshots, relative to its commit folder.
+snap_rels() {
+  local p
+  [ -d "$1/snapshots" ] || return 0
+  find -L "$1/snapshots" -mindepth 2 -type f 2>/dev/null | while IFS= read -r p; do
+    p=${p#"$1/snapshots/"}
+    printf '%s\n' "${p#*/}"
+  done | sort -u
+}
+
+# snap_split: "<repo dir>\t<file in snapshot>" for each cache path on stdin.
+snap_split() {
+  local p d
+  while IFS= read -r p; do
+    case $p in "$HF_HUB_DIR"/models--*/snapshots/*/*) ;; *) continue ;; esac
+    p=${p#"$HF_HUB_DIR"/}
+    d=${p%%/*}
+    p=${p#*/snapshots/}
+    printf '%s/%s\t%s\n' "$HF_HUB_DIR" "$d" "${p#*/}"
+  done
+}
+
+# rel_path DIR REL: REL in the first of DIR's snapshots that has it.
+rel_path() {
+  local s
+  for s in "$1"/snapshots/*/; do
+    if [ -f "$s$2" ]; then printf '%s\n' "$s$2"; return 0; fi
+  done
+}
+
+partial_bytes() {
+  { find "$1/blobs" -maxdepth 1 -type f -name '*.downloadInProgress' -exec stat -f %z {} + 2>/dev/null || true; } |
+    awk '{ t += $1 } END { printf "%.0f\n", t }'
+}
+
+plan_reset() { ui_tmp; PLAN="$UI_TMP/plan"; : >"$PLAN"; rm -f "$UI_TMP"/gone.*; }
+
+# plan_repo DIR GONE KEEP: add DIR's actions to $PLAN. GONE is a file listing
+# the model GGUFs to delete (paths inside a snapshot). If no model GGUF would
+# be left, the mmproj files go too, and if no file at all would be left, the
+# repo is cleared. KEEP=1 (prune, in a repo a role points at) deletes GONE only.
+plan_repo() {
+  local dir=$1 kind rel path
+  snap_rels "$dir" | awk -v gone="$2" -v keep="$3" '
+    BEGIN { while ((getline l < gone) > 0) if (l != "") G[l] = 1 }
+    function kind(p,   a, n, b) {
+      n = split(p, a, "/"); b = tolower(a[n])
+      if (b !~ /\.gguf$/) return "other"
+      return b ~ /^mmproj/ ? "mmproj" : "model"
+    }
+    { all[++na] = $0; if (kind($0) == "model" && !($0 in G)) models_left = 1 }
+    END {
+      for (i = 1; i <= na; i++)
+        if (all[i] in G || (!keep && !models_left && kind(all[i]) == "mmproj")) print "f\t" all[i]
+        else left = 1
+      if (!keep && !left) print "r"
+    }' | while IFS=$'\t' read -r kind rel; do
+    if [ "$kind" = r ]; then
+      printf 'r\t%s\t-\t%s\t%s\n' "$dir" "$(partial_bytes "$dir")" "$dir"
+    else
+      path=$(rel_path "$dir" "$rel")
+      printf 'f\t%s\t%s\t%s\t%s\n' "$dir" "$rel" "$(stat -L -f %z "$path")" "$path"
+    fi
+  done >>"$PLAN"
+}
+
+# plan_rm TARGET...: plan deleting each target (a role, or user/repo[:quant]).
+# Targets with no complete download in the cache are listed in PLAN_MISSING.
+PLAN_MISSING=""
+plan_rm() {
+  local t m spec d dirs=""
+  plan_reset
+  for t in "$@"; do
+    if is_role "$t"; then
+      m=$(role_model "$t")
+      [ -n "$m" ] || die "role $t has no hf-repo or model in $MODELS_INI"
+      is_hf "$m" || die "role $t uses a local file ($m); ranch only deletes from the Hugging Face cache"
+      spec=$m
+    else
+      case $t in
+        */*) spec=$t ;;
+        *) die "no role named '$t' (roles: $(roles | xargs)); for a cached model, give user/repo[:quant]" ;;
+      esac
+    fi
+    d=$(repo_dir "$spec")
+    [ -d "$d" ] || { PLAN_MISSING="$PLAN_MISSING $t"; continue; }
+    hf_files "$spec" | snap_split | cut -f2 >>"$UI_TMP/gone.${d##*/}"
+    [ -n "$(hf_files "$spec")" ] || PLAN_MISSING="$PLAN_MISSING $t"
+    case $'\n'$dirs in *$'\n'$d$'\n'*) ;; *) dirs+="$d"$'\n' ;; esac
+  done
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    plan_repo "$d" "$UI_TMP/gone.${d##*/}" 0
+  done <<<"$dirs"
+}
+
+# plan_prune: plan deleting every GGUF no role uses. In a repo no role points
+# at, that is all of its GGUFs, and its partial downloads go too.
+plan_prune() {
+  local r m d used kept gone
+  plan_reset
+  used="$UI_TMP/used" kept="$UI_TMP/kept"
+  : >"$used"
+  : >"$kept"
+  for r in $(roles); do
+    m=$(role_model "$r")
+    role_files "$r" | snap_split >>"$used"
+    if is_hf "$m"; then repo_dir "$m" >>"$kept"; fi
+  done
+  cut -f1 "$used" >>"$kept"
+  for d in "$HF_HUB_DIR"/models--*; do
+    [ -d "$d" ] || continue
+    # Leave alone repos llama.cpp has never written to.
+    if [ -z "$(find -L "$d/snapshots" -iname '*.gguf' 2>/dev/null | head -n1)" ] &&
+      [ -z "$(find "$d/blobs" -maxdepth 1 -name '*.downloadInProgress' 2>/dev/null | head -n1)" ]; then
+      continue
+    fi
+    gone="$UI_TMP/gone.${d##*/}"
+    snap_rels "$d" | awk -v used="$used" -v d="$d" '
+      BEGIN { while ((getline l < used) > 0) { split(l, f, "\t"); if (f[1] == d) U[f[2]] = 1 } }
+      { n = split($0, a, "/"); b = tolower(a[n]) }
+      b ~ /\.gguf$/ && b !~ /^mmproj/ && !($0 in U)' >"$gone"
+    if grep -Fxq -- "$d" "$kept"; then plan_repo "$d" "$gone" 1; else plan_repo "$d" "$gone" 0; fi
+  done
+}
+
+plan_count() { awk -F'\t' '$1 == "f"' "$PLAN" | wc -l | tr -d ' '; }
+plan_bytes() { awk -F'\t' '{ t += $4 } END { printf "%.0f\n", t }' "$PLAN"; }
+plan_partial() { awk -F'\t' '$1 == "r" { t += $4 } END { printf "%.0f\n", t }' "$PLAN"; }
+
+# plan_roles: roles whose files $PLAN deletes. They download them again on use.
+plan_roles() {
+  local r m rk keys="$UI_TMP/plan-keys"
+  cut -f1-3 "$PLAN" >"$keys"
+  for r in $(roles); do
+    m=$(role_model "$r") rk=""
+    if is_hf "$m"; then rk="r"$'\t'"$(repo_dir "$m")"$'\t'"-"; fi
+    if {
+      role_files "$r"
+      if is_hf "$m"; then hf_mmproj_files "$m"; fi
+    } | snap_split | awk -v keys="$keys" -v rk="$rk" '
+      BEGIN { while ((getline l < keys) > 0) K[l] = 1; if (rk != "" && rk in K) found = 1 }
+      ("f\t" $0) in K { found = 1 }
+      END { exit !found }'; then
+      say "$r"
+    fi
+  done
+}
+
+plan_show() {
+  local kind dir rel bytes path
+  while IFS=$'\t' read -r kind dir rel bytes path; do
+    if [ "$kind" = f ]; then
+      printf '  %-40s %-44s %s\n' "$(repo_name "$dir")" "$rel" "$(fmt_bytes "$bytes")"
+    elif [ "$bytes" -gt 0 ]; then
+      printf '  %-40s %-44s %s\n' "$(repo_name "$dir")" "(partial download)" "$(fmt_bytes "$bytes")"
+    fi
+  done <"$PLAN"
+}
+
+# plan_json DELETED [ROLES [UNLOADED]]: $PLAN as JSON.
+plan_json() {
+  jq -Rn --arg cache "$HF_HUB_DIR" --argjson deleted "$1" --arg roles "${2-}" --arg unloaded "${3-}" '
+    def name: split("/") | last | ltrimstr("models--") | sub("--"; "/");
+    def words: split(" ") | map(select(. != ""));
+    [inputs | split("\t")] as $l
+    | {hf_cache: $cache, deleted: $deleted,
+       bytes: ([$l[] | .[3] | tonumber] | add // 0),
+       files: [$l[] | select(.[0] == "f") | {repo: (.[1] | name), file: .[2], path: .[4], bytes: (.[3] | tonumber)}],
+       cleared_repos: [$l[] | select(.[0] == "r") | {repo: (.[1] | name), path: .[1], partial_bytes: (.[3] | tonumber)}],
+       roles: ($roles | words), unloaded: ($unloaded | words)}' <"$PLAN"
+}
+
+# plan_apply: delete what $PLAN lists.
+plan_apply() {
+  local kind dir rel bytes path s p t blob
+  : >"$UI_TMP/blobs"
+  while IFS=$'\t' read -r kind dir rel bytes path; do
+    case $dir in "$HF_HUB_DIR"/models--?*) ;; *) die "refusing to delete outside $HF_HUB_DIR: $dir" ;; esac
+    [ "$kind" = f ] || continue
+    case /$rel/ in */../*) die "refusing to delete $rel in $dir" ;; esac
+    for s in "$dir"/snapshots/*/; do
+      p="$s$rel"
+      if [ -L "$p" ]; then
+        t=$(readlink "$p")
+        if [ -f "$dir/blobs/${t##*/}" ]; then printf '%s\n' "$dir/blobs/${t##*/}" >>"$UI_TMP/blobs"; fi
+        rm -f "$p"
+      elif [ -f "$p" ]; then
+        rm -f "$p"
+      fi
+    done
+  done <"$PLAN"
+  # A blob goes once no snapshot links to it (two names can share one blob).
+  sort -u "$UI_TMP/blobs" | while IFS= read -r blob; do
+    dir=${blob%/blobs/*}
+    if [ -z "$(find "$dir/snapshots" -type l -lname "*/${blob##*/}" 2>/dev/null | head -n1)" ]; then
+      rm -f "$blob" "$HF_HUB_DIR/.locks/${dir##*/}/${blob##*/}.lock"
+    fi
+  done
+  # Cleared repos lose partial downloads, dangling links, refs and locks.
+  while IFS=$'\t' read -r kind dir rel bytes path; do
+    [ "$kind" = r ] || continue
+    find "$dir/blobs" -maxdepth 1 -type f -name '*.downloadInProgress' -delete 2>/dev/null || true
+    find "$dir/snapshots" -type l ! -exec test -e {} \; -delete 2>/dev/null || true
+    rm -rf "$dir/refs" "$HF_HUB_DIR/.locks/${dir##*/}"
+  done <"$PLAN"
+  # Then empty folders: in snapshots, or anywhere (the repo too) once cleared.
+  cut -f1,2 "$PLAN" | sort -u | while IFS=$'\t' read -r kind dir; do
+    if [ "$kind" = r ]; then
+      find "$dir" -depth -type d -empty -delete 2>/dev/null || true
+    else
+      find "$dir/snapshots" -mindepth 1 -depth -type d -empty -delete 2>/dev/null || true
+    fi
+  done
+}
+
+# plan_run HEADING: show $PLAN, ask, unload the roles it affects, delete.
+plan_run() {
+  local roles r x st busy="" unloaded="" n bytes partial held="" what
+  roles=$(plan_roles | xargs)
+  n=$(plan_count) bytes=$(plan_bytes) partial=$(plan_partial)
+  if [ -n "$roles" ] && router_alive; then
+    for r in $roles; do
+      st=$(role_state "$r")
+      case $st in unloaded | missing) ;; *) busy="$busy $r:$st" ;; esac
+    done
+  fi
+  if [ "$PLAN_JSON" = 0 ]; then
+    say "$B$1$N"
+    plan_show
+    say "frees $(fmt_bytes "$bytes")"
+    for x in $busy; do say "${x%%:*} is ${x#*:}; it is unloaded first"; done
+    for r in $roles; do say "${D}$r keeps its model in models.ini and downloads it again on next use (or: ranch pull $r)$N"; done
+  fi
+  if [ "$DRY_RUN" = 1 ]; then
+    if [ "$PLAN_JSON" = 1 ]; then plan_json false "$roles"; else say "(dry run: nothing deleted)"; fi
+    return 0
+  fi
+  confirm "delete?" || { say "nothing deleted"; return 1; }
+
+  for x in $busy; do
+    if [ "$PLAN_JSON" = 1 ]; then unload_role "${x%%:*}" >&2; else unload_role "${x%%:*}"; fi
+    unloaded="$unloaded ${x%%:*}"
+  done
+  # Anything else holding a file open keeps its space until it exits.
+  if [ "$n" -gt 0 ]; then
+    held=$(awk -F'\t' '$1 == "f" { print $5 }' "$PLAN" | tr '\n' '\0' | xargs -0 lsof -t -- 2>/dev/null | sort -u | xargs || true)
+  fi
+  plan_apply
+  if router_alive; then api_get '/models?reload=1' >/dev/null 2>&1 || true; fi
+
+  if [ "$PLAN_JSON" = 1 ]; then
+    plan_json true "$roles" "$unloaded"
+  else
+    what=$(plural "$n" file)
+    if [ "$partial" -gt 0 ]; then
+      if [ "$n" -gt 0 ]; then what="$what and partial downloads"; else what="partial downloads"; fi
+    fi
+    say_ok "deleted $what, freed $(fmt_bytes "$bytes")"
+  fi
+  for x in $held; do warn "pid $x ($(proc_name "$x")) still has some of them open; their space comes back when it exits"; done
+}
+
+plan_flags() {
+  case $1 in
+    --dry-run | -n) DRY_RUN=1 ;;
+    --yes | -y) ASSUME_YES=1 ;;
+    --json) PLAN_JSON=1 ;;
+    *) return 1 ;;
+  esac
+}
+
+plan_check_flags() {
+  [ "$PLAN_JSON" = 0 ] || [ "$DRY_RUN" = 1 ] || [ "$ASSUME_YES" = 1 ] ||
+    die "--json never prompts; add --dry-run to preview or --yes to delete"
+}
+
+cmd_rm() {
+  local a targets=""
+  for a in "$@"; do
+    plan_flags "$a" && continue
+    case $a in -*) die "rm: unknown option $a" ;; *) targets="$targets $a" ;; esac
+  done
+  [ -n "$targets" ] || die "usage: ranch rm [--dry-run] [--yes] [--json] <role | user/repo[:quant]>... (ranch ls shows what is downloaded)"
+  plan_check_flags
+  # shellcheck disable=SC2086 # role names and repo specs have no spaces
+  plan_rm $targets
+  if [ "$(plan_count)" = 0 ] && [ "$(plan_partial)" = 0 ]; then
+    if [ "$PLAN_JSON" = 1 ]; then plan_json false; else say "nothing to delete:$targets not downloaded"; fi
+    return 0
+  fi
+  [ -z "$PLAN_MISSING" ] || warn "not downloaded:$PLAN_MISSING"
+  plan_run "delete from $(tildify "$HF_HUB_DIR")"
+}
+
+cmd_prune() {
+  local a
+  for a in "$@"; do plan_flags "$a" || die "prune: unknown option $a"; done
+  plan_check_flags
+  plan_prune
+  if [ "$(plan_count)" = 0 ] && [ "$(plan_partial)" = 0 ]; then
+    if [ "$PLAN_JSON" = 1 ]; then plan_json false; else say "nothing to prune: every GGUF in $(tildify "$HF_HUB_DIR") is used by a role"; fi
+    return 0
+  fi
+  plan_run "GGUFs in $(tildify "$HF_HUB_DIR") not used by any role"
 }
 
 cmd_alias() {
@@ -1425,6 +1756,12 @@ ${B}usage:${N} ranch <command> [args]
                         ranch.conf, or after \`brew upgrade llama.cpp\`)
   ${B}logs${N} [-f] [role]      router log, or only one role's lines
   ${B}pull${N} <role>           download a role's model without loading it
+  ${B}rm${N} <role|user/repo[:quant]>...
+                        delete downloaded models to free disk; a role keeps its
+                        model in models.ini and downloads it again on next use
+  ${B}prune${N}                 delete every GGUF no role uses (what \`ranch ls\` lists)
+                        rm and prune show what goes and ask first; --dry-run,
+                        --yes, --json
   ${B}alias${N} <role> <user/repo[:quant] | /path/model.gguf>
                         point a role (new or existing) at a different model
   ${B}open${N}                  open the llama-server web UI
@@ -1460,6 +1797,8 @@ main() {
     restart) cmd_restart ;;
     logs | log) cmd_logs "$@" ;;
     pull) cmd_pull "$@" ;;
+    rm | remove) cmd_rm "$@" ;;
+    prune) cmd_prune "$@" ;;
     alias) cmd_alias "$@" ;;
     open) cmd_open ;;
     sync) cmd_sync "$@" ;;
