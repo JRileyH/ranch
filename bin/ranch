@@ -28,22 +28,21 @@ SELF=$(real_path "$0")
 REPO_DIR=$(cd "$(dirname "$SELF")/.." && pwd)
 REPO_CONF_DIR="$REPO_DIR/config"
 
-# Machines whose hardware wants different models get their own models.ini in
-# the repo, config/hosts/<name>/models.ini; the rest share config/models.ini.
-MACHINE=${RANCH_HOSTNAME:-$(scutil --get LocalHostName 2>/dev/null || hostname -s)}
-MACHINE_INI="$REPO_CONF_DIR/hosts/$MACHINE/models.ini"
-SHARED_INI="$REPO_CONF_DIR/models.ini"
-
 CONFIG_DIR="${RANCH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/llama}"
-MODELS_INI="$CONFIG_DIR/models.ini"
+SHARED_INI="$CONFIG_DIR/models.ini"
 RANCH_CONF="$CONFIG_DIR/ranch.conf"
 CATALOG="$CONFIG_DIR/catalog.conf"
 # Before `ranch install`, fall back to the repo copies so ls/doctor/serve work.
-if [ ! -e "$MODELS_INI" ]; then
-  if [ -f "$MACHINE_INI" ]; then MODELS_INI=$MACHINE_INI; else MODELS_INI=$SHARED_INI; fi
-fi
+[ -e "$SHARED_INI" ] || SHARED_INI="$REPO_CONF_DIR/models.ini"
 [ -e "$RANCH_CONF" ] || RANCH_CONF="$REPO_CONF_DIR/ranch.conf"
 [ -e "$CATALOG" ] || CATALOG="$REPO_CONF_DIR/catalog.conf"
+
+# A machine whose hardware wants other models than the shared models.ini has
+# models.local.ini next to it (in the repo, where git ignores it). ranch and
+# the router read that instead; `ranch recommend --apply` writes it.
+LOCAL_INI="$(dirname "$(real_path "$SHARED_INI")")/models.local.ini"
+MODELS_INI=$SHARED_INI
+[ ! -f "$LOCAL_INI" ] || MODELS_INI=$LOCAL_INI
 
 # Model cache, resolved in the same order as llama.cpp (common/hf-cache.cpp).
 HF_HUB_DIR="${LLAMA_CACHE:-${HF_HUB_CACHE:-${HUGGINGFACE_HUB_CACHE:-${HF_HOME:+$HF_HOME/hub}}}}"
@@ -224,6 +223,14 @@ fmt_bytes() {
   say "$((x / 10)).$((x % 10))$1"
 }
 
+# fmt_ctx N: a context size in tokens, 131072 -> 128k. Sizes that aren't a
+# multiple of 1024 print as is, so nothing is rounded.
+fmt_ctx() {
+  local c=${1:-}
+  case $c in '' | *[!0-9]* | 0) say "${c:--}"; return ;; esac
+  if [ $((c % 1024)) = 0 ]; then say "$((c / 1024))k"; else say "$c"; fi
+}
+
 # fmt_secs N: 45s, 3m41s, 1h05m. Finer than fmt_dur, for waits and ETAs.
 fmt_secs() {
   local s=${1:-0}
@@ -312,8 +319,8 @@ is_role() {
   return 1
 }
 
-# ini_get SECTION KEYS: value of the first of the comma-separated KEYS set in
-# SECTION, falling back to the [*] section.
+# ini_get SECTION KEYS [FILE]: value of the first of the comma-separated KEYS
+# set in SECTION, falling back to the [*] section. FILE defaults to models.ini.
 ini_get() {
   awk -v sec="$1" -v keys="$2" '
     BEGIN { n = split(keys, K, ",") }
@@ -328,7 +335,7 @@ ini_get() {
         else if (cur == "*" && !gf) { gv = v; gf = 1 }
       }
     }
-    END { if (sf) print sv; else if (gf) print gv }' "$MODELS_INI"
+    END { if (sf) print sv; else if (gf) print gv }' "${3:-$MODELS_INI}"
 }
 
 # ini_edit SECTION KEYS [VALUE] <file: in SECTION, drop every spelling in KEYS,
@@ -374,10 +381,11 @@ ini_edit() {
 # Write new content to models.ini in place, so the install symlink survives.
 ini_write() { printf '%s\n' "$1" >"$MODELS_INI"; }
 
+# role_model ROLE [FILE]: the hf-repo or model path ROLE points at.
 role_model() {
   local m
-  m=$(ini_get "$1" "$K_HF")
-  [ -n "$m" ] || m=$(ini_get "$1" "$K_MODEL")
+  m=$(ini_get "$1" "$K_HF" "${2-}")
+  [ -n "$m" ] || m=$(ini_get "$1" "$K_MODEL" "${2-}")
   printf '%s\n' "$m"
 }
 
@@ -677,7 +685,7 @@ cmd_ls() {
     else
       disk="${YEL}not downloaded${N} ${D}(ranch pull $role)${N}"
     fi
-    printf '%-10s %-44s %-8s %s\n' "$role" "$model" "$ctx" "$disk"
+    printf '%-10s %-44s %-8s %s\n' "$role" "$model" "$(fmt_ctx "$ctx")" "$disk"
   done <<<"$(jq -r '.roles[] | [.role, (if .model == "" then "-" else .model end), .ctx, .downloaded, .bytes, .mmproj_bytes] | @tsv' <<<"$s")"
 
   local suites
@@ -1401,9 +1409,9 @@ cmd_alias() {
 # -------------------------------------------------------------- recommend ----
 # catalog.conf lists candidate models per role, best first (format in its
 # header). `ranch recommend` picks the first whose GPU memory need fits this
-# machine and can write it into models.ini. A machine that shares
-# config/models.ini gets its own config/hosts/<name>/models.ini for that, so
-# one Mac's pick never changes another's.
+# machine. Where the shared models.ini's pick isn't that, `--apply` writes
+# models.local.ini: the shared file with this machine's picks swapped in.
+# Where the shared file is right, there is no local file.
 
 # catalog_rows [ROLE]: one TSV line per candidate, best first:
 #   role  index  model  needs (MiB)  ctx-size  settings (key=value ...; "-" if none)
@@ -1442,20 +1450,20 @@ gpu_mib() {
     END { print m + 0 }'
 }
 
-uses_shared_ini() { [ "$(real_path "$MODELS_INI")" = "$(real_path "$SHARED_INI")" ]; }
-
-# recommend_json [ROLE]: this machine's specs and, per catalog role, which
-# candidates fit, which one is in use and which one ranch recommends.
+# recommend_json [ROLE] [FILE]: this machine's specs and, per catalog role,
+# which candidates fit, which one FILE (default: models.ini in use) picks and
+# which one ranch recommends.
 recommend_json() {
-  local rows r cur=""
+  local rows r cur="" f=${2:-$MODELS_INI}
   rows=$(catalog_rows "${1-}")
   for r in $(printf '%s\n' "$rows" | cut -f1 | awk '!seen[$0]++'); do
-    cur+="$r"$'\t'"$(role_model "$r")"$'\t'"$(ini_get "$r" "$K_CTX")"$'\n'
+    cur+="$r"$'\t'"$(role_model "$r" "$f")"$'\t'"$(ini_get "$r" "$K_CTX" "$f")"$'\n'
   done
   jq -n --arg rows "$rows" --arg cur "$cur" --argjson gpu "$(gpu_mib)" --argjson margin "$MEMORY_MARGIN" \
-    --arg machine "$MACHINE" --arg chip "$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)" \
+    --arg machine "$(scutil --get LocalHostName 2>/dev/null || hostname -s)" \
+    --arg chip "$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)" \
     --argjson ram "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" --arg ini "$MODELS_INI" \
-    --arg machine_ini "$MACHINE_INI" --argjson shared "$(if uses_shared_ini; then echo true; else echo false; fi)" '
+    --arg shared "$SHARED_INI" --arg local "$(if [ -f "$LOCAL_INI" ]; then say "$LOCAL_INI"; fi)" '
     def mib: . * 1048576;
     def lc: ascii_downcase;
     ($cur | split("\n") | map(select(. != "") | split("\t"))
@@ -1468,7 +1476,8 @@ recommend_json() {
         | . + {fits: (.needs_mib <= $usable)})) as $all
     | {machine: {name: $machine, chip: $chip, ram_bytes: $ram, gpu_bytes: ($gpu | mib),
                  margin_bytes: ($margin | mib), usable_bytes: ([$usable, 0] | max | mib),
-                 models_ini: $ini, shares_models_ini: $shared, own_models_ini: $machine_ini},
+                 models_ini: $ini, shared_models_ini: $shared,
+                 local_models_ini: (if $local == "" then null else $local end)},
        roles: [ ($all | map(.role) | reduce .[] as $r ([]; if index([$r]) then . else . + [$r] end))[] as $r
          | [$all[] | select(.role == $r)] as $c
          | ($current[$r] // {model: "", ctx: null}) as $cur
@@ -1522,6 +1531,32 @@ catalog_apply() {
   printf '%s\n' "$buf" | ini_edit "$role" "$K_NPRED" "$npred"
 }
 
+# local_wanted: what this machine should read: the shared models.ini with the
+# recommended candidate swapped in for each role whose shared pick isn't it.
+# Identical to the shared file when this machine needs no models.local.ini.
+local_wanted() {
+  local s r i new
+  s=$(recommend_json "" "$SHARED_INI")
+  new=$(cat "$SHARED_INI")
+  while IFS=$'\t' read -r r i; do
+    [ -n "$r" ] || continue
+    new=$(printf '%s\n' "$new" | catalog_apply "$r" "$i")
+  done <<<"$(jq -r '.roles[] | select(.recommended != null and (.up_to_date | not)) | [.role, .recommended] | @tsv' <<<"$s")"
+  printf '%s\n' "$new"
+}
+
+# local_state: ok | create (needs a models.local.ini) | rebuild (it differs
+# from what --apply would write) | remove (the shared file suits this machine).
+local_state() {
+  local want
+  want=$(local_wanted)
+  if [ "$want" = "$(cat "$SHARED_INI")" ]; then
+    if [ -f "$LOCAL_INI" ]; then say remove; else say ok; fi
+  elif [ ! -f "$LOCAL_INI" ]; then say create
+  elif [ "$want" = "$(cat "$LOCAL_INI")" ]; then say ok
+  else say rebuild; fi
+}
+
 # recommend_show JSON [nohint]: the machine, each role's candidates, and
 # what to do next (unless nohint: install offers the change itself).
 recommend_show() {
@@ -1530,9 +1565,9 @@ recommend_show() {
   printf '%s%-13s%s %s · %s · %s GB RAM\n' "$B" "this machine" "$N" "$name" "$chip" "$((ram / 1073741824))"
   printf '%s%-13s%s %s per llama.cpp, minus %s memory-margin = %s%s%s for models\n' "$B" "GPU memory" "$N" \
     "$(fmt_bytes "$gpu")" "$(fmt_bytes "$margin")" "$B" "$(fmt_bytes "$usable")" "$N"
-  if uses_shared_ini; then line="shared $(tildify "$SHARED_INI")"
-  else line=$(tildify "$(real_path "$MODELS_INI")"); fi
-  printf '%s%-13s%s %s\n' "$B" "models.ini" "$N" "$line"
+  if [ -f "$LOCAL_INI" ]; then line="$(tildify "$LOCAL_INI") (this machine only)"
+  else line="$(tildify "$(real_path "$SHARED_INI")") (shared)"; fi
+  printf '%s%-13s%s %s\n' "$B" "reads" "$N" "$line"
 
   for role in $(jq -r '.roles[].role' <<<"$s"); do
     printf '\n%s%s%s\n' "$B" "$role" "$N"
@@ -1542,7 +1577,7 @@ recommend_show() {
       if [ "$fits" = false ]; then
         if [ -n "$mark" ]; then mark="$mark$D, too big$N"; else mark=" ${D}too big$N"; fi
       fi
-      printf '  %s %5s %5s  %s%s\n' "$st" "$(fmt_bytes "$needs")" "$((ctx / 1024))k" "$model" "$mark"
+      printf '  %s %5s %5s  %s%s\n' "$st" "$(fmt_bytes "$needs")" "$(fmt_ctx "$ctx")" "$model" "$mark"
     done <<<"$(jq -r --arg r "$role" '.roles[] | select(.role == $r) | . as $x | .candidates[]
       | [.index, .model, .ctx, .needs_bytes, .fits,
          ([if .index == $x.recommended then "recommended" else empty end,
@@ -1554,68 +1589,86 @@ recommend_show() {
       say_ok "$role already uses the recommended model"
     elif [ "$i" = - ]; then
       warn "$role: no candidate fits $(fmt_bytes "$usable"); add a smaller one to $(tildify "$CATALOG") or lower memory-margin"
-    elif [ "$hint" != hint ]; then
-      :
     elif [ "$model" = - ]; then
-      say "${YEL}!$N $role is not in models.ini yet; ranch recommend --apply adds it"
+      say "${YEL}!$N $role is not in models.ini"
     else
-      say "${YEL}!$N $role uses $model ($((${ctx/-/0} / 1024))k); ranch recommend --apply switches it (shows the diff, asks first)"
+      say "${YEL}!$N $role uses $model ($(fmt_ctx "$ctx")), not the recommended one"
     fi
   done
+
+  [ "$hint" = hint ] || return 0
+  say ""
+  case $(local_state) in
+    create) say "${D}ranch recommend --apply writes $(tildify "$LOCAL_INI") for this machine; the shared models.ini stays as it is$N" ;;
+    rebuild) say "${D}$(tildify "$LOCAL_INI") differs from the shared models.ini plus this machine's picks; ranch recommend --apply rebuilds it$N" ;;
+    remove) say "${D}the shared models.ini suits this machine; ranch recommend --apply deletes $(tildify "$LOCAL_INI")$N" ;;
+  esac
 }
 
-# recommend_apply JSON: write each out-of-date role's recommended candidate
-# into this machine's models.ini, creating config/hosts/<name>/models.ini if
-# the machine shares config/models.ini.
-recommend_apply() {
-  local s=$1 sync=${2:-sync} target old new r i changed="" bad_keys preset rargs share=0
-  if uses_shared_ini; then share=1 target=$MACHINE_INI; else target=$(real_path "$MODELS_INI"); fi
-  old=$(cat "$MODELS_INI")
-  new=$old
-  while IFS=$'\t' read -r r i; do
-    [ -n "$r" ] || continue
-    new=$(printf '%s\n' "$new" | catalog_apply "$r" "$i")
-    changed="$changed $r"
-  done <<<"$(jq -r '.roles[] | select(.recommended != null and (.up_to_date | not)) | [.role, .recommended] | @tsv' <<<"$s")"
-  if [ -z "$changed" ] || [ "$old" = "$new" ]; then say "nothing to apply"; return 0; fi
+# router_follow: make a running router read $MODELS_INI: reload its presets,
+# or restart it if it was started with another file.
+router_follow() {
+  local rargs preset
+  router_alive || return 0
+  rargs=$(ps -o args= -p "$(listen_pid "$PORT")" 2>/dev/null || true)
+  preset=${rargs#*--models-preset }
+  preset=${preset%% *}
+  if [ "$(real_path "$preset")" = "$(real_path "$MODELS_INI")" ]; then
+    api_get '/models?reload=1' >/dev/null 2>&1 && say_ok "router reloaded its presets (changed roles reload on next request)"
+  elif [ "$DRY_RUN" = 0 ] && confirm "restart the router so it reads $(tildify "$MODELS_INI")? (unloads loaded models)"; then
+    cmd_restart
+  else
+    say "the router still reads $(tildify "$preset"); run: ranch restart"
+  fi
+}
 
-  # Unknown keys would stop the router from starting.
-  bad_keys=$(printf '%s\n' "$new" | awk '/^[[:space:]]*[;#\[]/ { next }
-    { i = index($0, "="); if (i) { k = substr($0, 1, i - 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); print k } }' |
-    sort -u | grep -Fxv -f <(allowed_preset_keys) || true)
-  [ -z "$bad_keys" ] || die "catalog sets keys llama-server doesn't know: $(printf '%s' "$bad_keys" | xargs)"
+# recommend_apply [nosync]: bring models.local.ini to what local_wanted says:
+# write it, rebuild it, or delete it when the shared models.ini suits this
+# machine. Shows the diff and asks first.
+recommend_apply() {
+  local sync=${1:-sync} want shared old bad_keys r
+  want=$(local_wanted)
+  shared=$(cat "$SHARED_INI")
+  old=$(cat "$MODELS_INI")
+  if [ "$want" = "$old" ] && { [ "$want" != "$shared" ] || [ ! -f "$LOCAL_INI" ]; }; then
+    say "nothing to apply"
+    return 0
+  fi
 
   say ""
-  diff -u --label "$(tildify "$(real_path "$MODELS_INI")") (now)" --label "$(tildify "$target") (after)" \
-    <(printf '%s\n' "$old") <(printf '%s\n' "$new") | show_diff || true
-  if [ "$share" = 1 ]; then
-    say "This machine shares $(tildify "$SHARED_INI"), so the change goes in a new file,"
-    say "$(tildify "$target"), and $MACHINE uses that from now on. Other machines keep the shared one."
-  fi
-  [ "$DRY_RUN" = 0 ] || { say "(dry run: nothing written)"; return 0; }
-  confirm "write $(tildify "$target")?" || { say "nothing changed"; return 1; }
-
-  mkdir -p "$(dirname "$target")"
-  printf '%s\n' "$new" >"$target"
-  say_ok "wrote $(tildify "$target")"
-  if [ "$share" = 1 ] && [ -L "$CONFIG_DIR/models.ini" ]; then
-    ln -sfn "$target" "$CONFIG_DIR/models.ini"
-    say_ok "linked $(tildify "$CONFIG_DIR/models.ini") -> $(tildify "$target")"
-  fi
-  [ "$share" = 0 ] || MODELS_INI=$target
-
-  if router_alive; then
-    rargs=$(ps -o args= -p "$(listen_pid "$PORT")" 2>/dev/null || true)
-    preset=${rargs#*--models-preset }
-    preset=${preset%% *}
-    if [ "$(real_path "$preset")" = "$target" ]; then
-      api_get '/models?reload=1' >/dev/null 2>&1 && say_ok "router reloaded its presets (changed roles reload on next request)"
+  if [ "$want" = "$shared" ]; then
+    diff -u --label "$(tildify "$LOCAL_INI") (now)" --label "$(tildify "$(real_path "$SHARED_INI")")" \
+      <(printf '%s\n' "$old") <(printf '%s\n' "$want") | show_diff || true
+    say "The shared models.ini suits this machine, so it doesn't need $(tildify "$LOCAL_INI")."
+    [ "$DRY_RUN" = 0 ] || { say "(dry run: nothing deleted)"; return 0; }
+    confirm "delete $(tildify "$LOCAL_INI") and use the shared models.ini?" || { say "nothing changed"; return 1; }
+    rm -f "$LOCAL_INI"
+    MODELS_INI=$SHARED_INI
+    say_ok "deleted $(tildify "$LOCAL_INI")"
+  else
+    # Unknown keys would stop the router from starting.
+    bad_keys=$(printf '%s\n' "$want" | awk '/^[[:space:]]*[;#\[]/ { next }
+      { i = index($0, "="); if (i) { k = substr($0, 1, i - 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); print k } }' |
+      sort -u | grep -Fxv -f <(allowed_preset_keys) || true)
+    [ -z "$bad_keys" ] || die "catalog sets keys llama-server doesn't know: $(printf '%s' "$bad_keys" | xargs)"
+    diff -u --label "$(tildify "$(real_path "$MODELS_INI")") (now)" --label "$(tildify "$LOCAL_INI") (after)" \
+      <(printf '%s\n' "$old") <(printf '%s\n' "$want") | show_diff || true
+    if [ -f "$LOCAL_INI" ]; then
+      say "Rebuilds $(tildify "$LOCAL_INI") from the shared models.ini with this machine's picks."
     else
-      say "the router reads $(tildify "$preset"); run: ranch restart"
+      say "The shared models.ini stays as it is. This machine gets $(tildify "$LOCAL_INI"),"
+      say "which only it uses, and reads that instead."
     fi
+    [ "$DRY_RUN" = 0 ] || { say "(dry run: nothing written)"; return 0; }
+    confirm "write $(tildify "$LOCAL_INI")?" || { say "nothing changed"; return 1; }
+    printf '%s\n' "$want" >"$LOCAL_INI"
+    MODELS_INI=$LOCAL_INI
+    say_ok "wrote $(tildify "$LOCAL_INI")"
   fi
-  for r in $changed; do
-    [ -n "$(role_files "$r")" ] || say "not downloaded yet: ranch pull $r"
+
+  router_follow
+  for r in $(catalog_roles); do
+    if is_role "$r" && [ -z "$(role_files "$r")" ]; then say "not downloaded yet: ranch pull $r"; fi
   done
   [ "$sync" != sync ] || cmd_sync # harness limits follow ctx-size; shows a diff and asks
 }
@@ -1640,8 +1693,12 @@ cmd_recommend() {
   s=$(recommend_json "$role")
   [ "$(jq -r .machine.gpu_bytes <<<"$s")" -gt 0 ] || die "llama.cpp reports no GPU memory (see: llama-server --list-devices)"
   if [ "$json" = 1 ]; then printf '%s\n' "$s"; return; fi
-  recommend_show "$s"
-  [ "$apply" = 0 ] || recommend_apply "$s"
+  if [ "$apply" = 1 ]; then
+    recommend_show "$s" nohint
+    recommend_apply
+  else
+    recommend_show "$s"
+  fi
 }
 
 cmd_open() {
@@ -1778,7 +1835,7 @@ link_file() {
 }
 
 cmd_install() {
-  local a bindir plist_new ini_src s
+  local a bindir plist_new
   for a in "$@"; do
     case $a in --yes | -y) ASSUME_YES=1 ;; --dry-run | -n) DRY_RUN=1 ;; *) die "install: unknown option $a" ;; esac
   done
@@ -1789,23 +1846,22 @@ cmd_install() {
   bindir=$(bin_dir)
   link_file "$REPO_DIR/bin/ranch" "$bindir/ranch"
 
-  # Symlinks, not copies: `ranch alias` and hand edits land in the repo, under version control.
+  # Symlinks, not copies: `ranch alias` and hand edits land in the repo, under
+  # version control. (A models.local.ini next to models.ini is the exception.)
   say "${B}2. config ($CONFIG_DIR)${N}"
-  if [ -f "$MACHINE_INI" ]; then ini_src=$MACHINE_INI; else ini_src=$SHARED_INI; fi
-  link_file "$ini_src" "$CONFIG_DIR/models.ini"
+  link_file "$REPO_CONF_DIR/models.ini" "$CONFIG_DIR/models.ini"
   link_file "$REPO_CONF_DIR/ranch.conf" "$CONFIG_DIR/ranch.conf"
   link_file "$REPO_CONF_DIR/catalog.conf" "$CONFIG_DIR/catalog.conf"
   if [ "$DRY_RUN" = 0 ]; then
-    MODELS_INI="$CONFIG_DIR/models.ini" RANCH_CONF="$CONFIG_DIR/ranch.conf" CATALOG="$CONFIG_DIR/catalog.conf"
+    SHARED_INI="$CONFIG_DIR/models.ini" RANCH_CONF="$CONFIG_DIR/ranch.conf" CATALOG="$CONFIG_DIR/catalog.conf"
+    LOCAL_INI="$(dirname "$(real_path "$SHARED_INI")")/models.local.ini" MODELS_INI=$SHARED_INI
+    [ ! -f "$LOCAL_INI" ] || MODELS_INI=$LOCAL_INI
     mkdir -p "$LOG_DIR"
   fi
 
   say "${B}3. models for this machine${N}"
-  s=$(recommend_json)
-  recommend_show "$s" nohint
-  if jq -e '[.roles[] | select(.recommended != null and (.up_to_date | not))] | length > 0' <<<"$s" >/dev/null; then
-    recommend_apply "$s" nosync || true
-  fi
+  recommend_show "$(recommend_json)" nohint
+  [ "$(local_state)" = ok ] || recommend_apply nosync || true
 
   say "${B}4. launchd agent ($PLIST)${N}"
   plist_new=$(render_plist)
@@ -1851,7 +1907,7 @@ cmd_uninstall() {
   for f in models.ini ranch.conf catalog.conf; do
     [ -L "$CONFIG_DIR/$f" ] || continue
     case $(real_path "$CONFIG_DIR/$f") in
-      "$REPO_CONF_DIR/$f" | "$MACHINE_INI") rm -f "$CONFIG_DIR/$f"; say "removed $CONFIG_DIR/$f (symlink)" ;;
+      "$REPO_CONF_DIR/$f") rm -f "$CONFIG_DIR/$f"; say "removed $CONFIG_DIR/$f (symlink)" ;;
     esac
   done
   for bindir in "$HOME/.local/bin" /opt/homebrew/bin; do
@@ -1860,6 +1916,7 @@ cmd_uninstall() {
     fi
   done
   say "left alone: harness configs (backups next to them as *.ranch-bak.*), logs in $LOG_DIR, models in $HF_HUB_DIR"
+  [ ! -f "$LOCAL_INI" ] || say "left alone: $LOCAL_INI (this machine's model picks)"
 }
 
 cmd_serve() {
@@ -1904,9 +1961,9 @@ doctor_fit() {
   while IFS=$'\t' read -r r m fits current need pick; do
     [ -n "$r" ] || continue
     if [ "$m" = - ]; then meh "catalog role $r is not in models.ini (ranch recommend --apply adds it)"
-    elif [ "$current" = true ]; then ok "role $r: best catalog fit for $MACHINE ($(fmt_bytes "$need") of $(fmt_bytes "$usable") for models)"
-    elif [ "$fits" = false ]; then bad "role $r: $m needs about $(fmt_bytes "$need"), more than the $(fmt_bytes "$usable") $MACHINE has for models (ranch recommend)"
-    elif [ "$fits" = true ]; then meh "role $r: ranch recommend suggests $pick on $MACHINE"
+    elif [ "$current" = true ]; then ok "role $r: best catalog fit for this machine ($(fmt_bytes "$need") of $(fmt_bytes "$usable") for models)"
+    elif [ "$fits" = false ]; then bad "role $r: $m needs about $(fmt_bytes "$need"), more than the $(fmt_bytes "$usable") this machine has for models (ranch recommend)"
+    elif [ "$fits" = true ]; then meh "role $r: ranch recommend suggests $pick on this machine"
     fi
   done <<<"$(jq -r '.roles[] | . as $x
     | ([.candidates[] | select(.index == $x.in_use)] | first) as $u
@@ -1928,7 +1985,7 @@ cmd_doctor() {
   else bad "ranch not on PATH (run ./install.sh)"; fi
 
   say "${B}config${N}"
-  for f in "$MODELS_INI" "$RANCH_CONF" "$CATALOG"; do
+  for f in "$SHARED_INI" "$RANCH_CONF" "$CATALOG"; do
     if [ ! -e "$f" ]; then bad "missing $f"
     elif [ -L "$f" ]; then ok "$f -> $(readlink "$f")"
     elif [ "${f#"$REPO_CONF_DIR"}" != "$f" ]; then meh "using repo copy $f (not installed; run ranch install)"
@@ -1940,12 +1997,7 @@ cmd_doctor() {
   if [ -z "$bad_keys" ]; then ok "models.ini: all keys known to llama-server"
   else bad "models.ini: unknown keys (router will refuse to start): $(printf '%s' "$bad_keys" | xargs)"; fi
   if [ -z "$(roles)" ]; then bad "models.ini defines no roles"; fi
-  if [ -f "$MACHINE_INI" ]; then
-    if [ "$(real_path "$MODELS_INI")" = "$MACHINE_INI" ]; then ok "$MACHINE uses its own $(tildify "$MACHINE_INI")"
-    else bad "$(tildify "$MACHINE_INI") exists but $MACHINE reads $(tildify "$(real_path "$MODELS_INI")") (ranch install)"; fi
-  elif uses_shared_ini; then
-    ok "$MACHINE uses the shared $(tildify "$SHARED_INI")"
-  fi
+  [ ! -f "$LOCAL_INI" ] || ok "this machine reads $(tildify "$LOCAL_INI") instead of models.ini"
   for r in $(roles); do
     m=$(role_model "$r")
     if [ -z "$m" ]; then bad "role $r: no hf-repo or model"; continue; fi
@@ -1959,6 +2011,10 @@ cmd_doctor() {
       grep -Fxv -f <(printf '%s\n' "$allowed") || true)
     [ -z "$bad_keys" ] || bad "catalog.conf: keys llama-server doesn't know: $(printf '%s' "$bad_keys" | xargs)"
     doctor_fit
+    case $(local_state) in
+      rebuild) meh "$(tildify "$LOCAL_INI") differs from the shared models.ini plus this machine's picks (ranch recommend --apply rebuilds it)" ;;
+      remove) meh "the shared models.ini suits this machine; $(tildify "$LOCAL_INI") isn't needed (ranch recommend --apply deletes it)" ;;
+    esac
   fi
   for s in $(conf_keys suite.); do
     for r in $(conf_get "suite.$s" ""); do is_role "$r" || bad "suite $s: unknown role $r"; done
@@ -2081,7 +2137,7 @@ ${B}config:${N}
                       per role; keys are llama-server flags without "--"
   $cdir/ranch.conf   port, suites, router limits, harness wiring
   $cdir/catalog.conf candidate models per role, for \`ranch recommend\`
-  this machine ($MACHINE) reads $(tildify "$(real_path "$MODELS_INI")")
+  this machine reads $(tildify "$(real_path "$MODELS_INI")")
   logs: $ldir/router.log
 
 ${B}roles:${N} $(roles 2>/dev/null | xargs)

@@ -29,7 +29,7 @@ ranch help              # everything else
 | What | Where |
 |---|---|
 | Per-role llama-server settings, in llama-server's own preset format | `config/models.ini` → `~/.config/llama/models.ini` |
-| Per-machine settings, for a Mac that needs other models | `config/hosts/<name>/models.ini` → `~/.config/llama/models.ini` |
+| This Mac's model picks, if the shared ones don't suit it (git ignores it) | `config/models.local.ini`, read instead of `models.ini` |
 | Candidate models per role, best first, with their GPU memory needs | `config/catalog.conf` → `~/.config/llama/catalog.conf` |
 | ranch-only settings (port, suites, router limits, harness wiring) | `config/ranch.conf` → `~/.config/llama/ranch.conf` |
 | Router service | `~/Library/LaunchAgents/local.ranch.router.plist` runs `ranch serve` |
@@ -37,7 +37,8 @@ ranch help              # everything else
 | Models | Hugging Face cache, `~/.cache/huggingface/hub` (where `-hf` puts them) |
 
 The config files are **symlinked** rather than copied, so edits (by hand or by
-`ranch alias`) land in this repo under version control. `$XDG_CONFIG_HOME` and
+`ranch alias`) land in this repo under version control, except on a Mac with a
+`models.local.ini` (below). `$XDG_CONFIG_HOME` and
 `$XDG_STATE_HOME` are respected. Nothing lives under `~/.claude` or anywhere
 else that belongs to one agent. `models.ini` works without ranch too:
 `llama-server --models-preset ~/.config/llama/models.ini`.
@@ -51,11 +52,13 @@ subtracts `memory-margin`, and recommends the first candidate that fits.
 `ranch install` offers the recommendation, and `ranch doctor` warns when a
 role's model is too big for the machine.
 
-Machines share `config/models.ini` until one needs something else. Then
-`ranch recommend --apply` writes `config/hosts/<name>/models.ini` (`<name>` is
-the Mac's LocalHostName; `RANCH_HOSTNAME` overrides it) and points
-`~/.config/llama/models.ini` at it. It's version-controlled like the shared
-copy, and `git pull` on another Mac never changes what that Mac runs.
+Every Mac uses `config/models.ini` unless its recommended models differ. On
+such a Mac, `ranch recommend --apply` writes `config/models.local.ini`: the
+shared file with this Mac's recommended models swapped in. Git ignores it, and
+ranch and the router read it instead of `models.ini`. Running `--apply` again
+rebuilds it from the shared file (so later changes there carry over), or
+deletes it once the shared file suits the Mac. `ranch alias` on that Mac edits
+the local file.
 
 ### Ports
 

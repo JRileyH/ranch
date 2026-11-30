@@ -2,5 +2,5 @@
 *.ranch-tmp
 .DS_Store
 
-config/hosts/*
-!config/hosts/.gitkeep
+# This machine's model picks, when the shared models.ini doesn't suit it.
+config/models.local.ini
